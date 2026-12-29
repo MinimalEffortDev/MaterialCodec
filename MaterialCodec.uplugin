@@ -1,0 +1,13 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "MaterialCodec",
+	"Description": "Export Unreal material graphs to editable JSON and import them as new materials.",
+	"Category": "Editor",
+	"CanContainContent": false,
+	"EnabledByDefault": false,
+	"Modules": [
+		{ "Name": "MaterialCodec", "Type": "Editor", "LoadingPhase": "Default" }
+	]
+}
