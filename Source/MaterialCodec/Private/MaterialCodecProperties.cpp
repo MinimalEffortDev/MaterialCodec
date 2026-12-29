@@ -14,15 +14,36 @@ namespace
 
 	bool IsComponentStruct(const UScriptStruct* Type)
 	{
-		return Type == TBaseStructure<FLinearColor>::Get() || Type == TBaseStructure<FColor>::Get()
+		static const TSet<FName> StructuredTypes
+		{
+			TEXT("CustomInput"), TEXT("CustomOutput"), TEXT("CustomDefine"), TEXT("ParameterChannelNames"),
+			TEXT("MaterialOverrideNanite"), TEXT("DisplacementScaling"), TEXT("DisplacementFadeRange"),
+			TEXT("LightmassMaterialInterfaceSettings"), TEXT("ParameterGroupData"), TEXT("Guid"),
+			TEXT("MaterialInstanceBasePropertyOverrides"), TEXT("MaterialParameterInfo"), TEXT("ScalarParameterAtlasInstanceData"),
+			TEXT("ScalarParameterValue"), TEXT("VectorParameterValue"), TEXT("DoubleVectorParameterValue"),
+			TEXT("TextureParameterValue"), TEXT("TextureCollectionParameterValue"), TEXT("ParameterCollectionParameterValue"),
+			TEXT("RuntimeVirtualTextureParameterValue"), TEXT("SparseVolumeTextureParameterValue"),
+			TEXT("FontParameterValue"), TEXT("ToonProfileParameterValue"), TEXT("UserSceneTextureOverride"),
+			TEXT("StaticParameterSet"), TEXT("StaticParameterSetRuntimeData"), TEXT("StaticParameterSetEditorOnlyData"),
+			TEXT("StaticSwitchParameter"), TEXT("StaticComponentMaskParameter"), TEXT("StaticTerrainLayerWeightParameter"),
+			TEXT("MaterialLayersFunctions"), TEXT("MaterialLayersFunctionsRuntimeData"), TEXT("MaterialLayersFunctionsEditorOnlyData")
+		};
+		return StructuredTypes.Contains(Type->GetFName())
+			|| Type == TBaseStructure<FLinearColor>::Get() || Type == TBaseStructure<FColor>::Get()
 			|| Type == TBaseStructure<FVector2D>::Get() || Type == TBaseStructure<FVector>::Get()
-			|| Type == TBaseStructure<FVector4>::Get();
+			|| Type == TBaseStructure<FVector4>::Get() || Type == TVariantStructure<FVector4d>::Get();
 	}
 
 	bool IsAssetType(const UClass* Class)
 	{
+		static const TSet<FName> AssetTypes
+		{
+			TEXT("MaterialInterface"), TEXT("PhysicalMaterial"), TEXT("PhysicalMaterialMask"), TEXT("SubsurfaceProfile"),
+			TEXT("SpecularProfile"), TEXT("ToonProfile"), TEXT("Font"), TEXT("RuntimeVirtualTexture"),
+			TEXT("SparseVolumeTexture"), TEXT("TextureCollection"), TEXT("CurveLinearColor"), TEXT("CurveLinearColorAtlas")
+		};
 		return Class->IsChildOf(UTexture::StaticClass()) || Class->IsChildOf(UMaterialFunctionInterface::StaticClass())
-			|| Class->IsChildOf(UMaterialParameterCollection::StaticClass());
+			|| Class->IsChildOf(UMaterialParameterCollection::StaticClass()) || AssetTypes.Contains(Class->GetFName());
 	}
 
 	bool IsEditable(const FProperty& Property)
@@ -34,6 +55,10 @@ namespace
 
 	bool IsSupported(const FProperty& Property)
 	{
+		if (const FArrayProperty* Array = CastField<FArrayProperty>(&Property))
+		{
+			return IsSupported(*Array->Inner);
+		}
 		if (const FStructProperty* Struct = CastField<FStructProperty>(&Property))
 		{
 			return IsComponentStruct(Struct->Struct);
@@ -42,12 +67,32 @@ namespace
 		{
 			return IsAssetType(Object->PropertyClass);
 		}
+		if (const FSoftObjectProperty* Object = CastField<FSoftObjectProperty>(&Property))
+		{
+			return IsAssetType(Object->PropertyClass);
+		}
 		return Property.IsA<FNumericProperty>() || Property.IsA<FBoolProperty>() || Property.IsA<FEnumProperty>()
-			|| Property.IsA<FNameProperty>() || Property.IsA<FStrProperty>();
+			|| Property.IsA<FNameProperty>() || Property.IsA<FStrProperty>() || Property.IsA<FTextProperty>();
 	}
 
 	TSharedPtr<FJsonValue> WriteValue(const FProperty& Property, const void* Address)
 	{
+		if (const FArrayProperty* Array = CastField<FArrayProperty>(&Property))
+		{
+			FScriptArrayHelper Helper(Array, Address);
+			TArray<TSharedPtr<FJsonValue>> Values;
+			Values.Reserve(Helper.Num());
+			for (int32 Index = 0; Index < Helper.Num(); ++Index)
+			{
+				TSharedPtr<FJsonValue> Value = WriteValue(*Array->Inner, Helper.GetRawPtr(Index));
+				if (!Value)
+				{
+					return nullptr;
+				}
+				Values.Add(MoveTemp(Value));
+			}
+			return MakeShared<FJsonValueArray>(MoveTemp(Values));
+		}
 		if (const FEnumProperty* Enum = CastField<FEnumProperty>(&Property))
 		{
 			const int64 Number = Enum->GetUnderlyingProperty()->GetSignedIntPropertyValue(Address);
@@ -60,7 +105,8 @@ namespace
 				return MakeShared<FJsonValueString>(Enum->GetNameStringByValue(Numeric->GetSignedIntPropertyValue(Address)));
 			}
 			const double Number = Numeric->IsFloatingPoint() ? Numeric->GetFloatingPointPropertyValue(Address)
-				: static_cast<double>(Numeric->GetSignedIntPropertyValue(Address));
+				: Numeric->CanHoldValue(int64(-1)) ? static_cast<double>(Numeric->GetSignedIntPropertyValue(Address))
+				: static_cast<double>(Numeric->GetUnsignedIntPropertyValue(Address));
 			if (FMath::IsFinite(Number) && (Numeric->IsFloatingPoint() || FMath::Abs(Number) <= MaxExactJsonInteger))
 			{
 				return MakeShared<FJsonValueNumber>(Number);
@@ -79,6 +125,12 @@ namespace
 		{
 			return MakeShared<FJsonValueString>(String->GetPropertyValue(Address));
 		}
+		if (const FTextProperty* Text = CastField<FTextProperty>(&Property))
+		{
+			FString Buffer;
+			FTextStringHelper::WriteToBuffer(Buffer, Text->GetPropertyValue(Address));
+			return MakeShared<FJsonValueString>(Buffer);
+		}
 		if (const FStructProperty* Struct = CastField<FStructProperty>(&Property))
 		{
 			return WriteComponents(Struct->Struct, Address);
@@ -91,6 +143,15 @@ namespace
 				return MakeShared<FJsonValueNull>();
 			}
 			return MakeShared<FJsonValueString>(Asset->GetPathName());
+		}
+		if (const FSoftObjectProperty* Object = CastField<FSoftObjectProperty>(&Property))
+		{
+			const FSoftObjectPtr Asset = Object->GetPropertyValue(Address);
+			if (Asset.IsNull())
+			{
+				return MakeShared<FJsonValueNull>();
+			}
+			return MakeShared<FJsonValueString>(Asset.ToSoftObjectPath().ToString());
 		}
 		return nullptr;
 	}
@@ -116,6 +177,24 @@ namespace
 		if (!Value)
 		{
 			return false;
+		}
+		if (const FArrayProperty* Array = CastField<FArrayProperty>(&Property))
+		{
+			const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+			if (!Value->TryGetArray(Values) || Values->Num() > 4096)
+			{
+				return false;
+			}
+			FScriptArrayHelper Helper(Array, Address);
+			Helper.EmptyAndAddValues(Values->Num());
+			for (int32 Index = 0; Index < Values->Num(); ++Index)
+			{
+				if (!ReadValue(*Array->Inner, Helper.GetRawPtr(Index), (*Values)[Index]))
+				{
+					return false;
+				}
+			}
+			return true;
 		}
 		if (const FEnumProperty* Enum = CastField<FEnumProperty>(&Property))
 		{
@@ -183,6 +262,26 @@ namespace
 			Object->SetObjectPropertyValue(Address, Asset);
 			return true;
 		}
+		if (const FSoftObjectProperty* Object = CastField<FSoftObjectProperty>(&Property))
+		{
+			FString Path;
+			if (!Value->IsNull() && (Value->Type != EJson::String || !Value->TryGetString(Path)
+				|| !FPackageName::IsValidObjectPath(Path)))
+			{
+				return false;
+			}
+			const FSoftObjectPtr Asset{FSoftObjectPath(Path)};
+			if (!Asset.IsNull())
+			{
+				const UObject* Resolved = Asset.LoadSynchronous();
+				if (!Resolved || !Resolved->IsAsset() || !Resolved->IsA(Object->PropertyClass))
+				{
+					return false;
+				}
+			}
+			Object->SetPropertyValue(Address, Asset);
+			return true;
+		}
 		FString Text;
 		if (Value->Type != EJson::String || !Value->TryGetString(Text))
 		{
@@ -200,6 +299,16 @@ namespace
 		if (const FStrProperty* String = CastField<FStrProperty>(&Property))
 		{
 			String->SetPropertyValue(Address, Text);
+			return true;
+		}
+		if (const FTextProperty* TextProperty = CastField<FTextProperty>(&Property))
+		{
+			FText Localized;
+			if (!FTextStringHelper::ReadFromBuffer(*Text, Localized))
+			{
+				Localized = FText::FromString(Text);
+			}
+			TextProperty->SetPropertyValue(Address, Localized);
 			return true;
 		}
 		return false;
@@ -223,6 +332,10 @@ TSharedPtr<FJsonValue> WriteComponents(const UScriptStruct* Type, const void* Ad
 	TSharedRef<FJsonObject> Json = MakeShared<FJsonObject>();
 	for (TFieldIterator<FProperty> It(Type); It; ++It)
 	{
+		if (It->ArrayDim != 1 || It->HasAnyPropertyFlags(CPF_Deprecated | CPF_Transient) || !IsSupported(**It))
+		{
+			continue;
+		}
 		TSharedPtr<FJsonValue> Value = WriteValue(**It, It->ContainerPtrToValuePtr<void>(Address));
 		if (!Value)
 		{
@@ -240,16 +353,17 @@ bool ReadComponents(const UScriptStruct* Type, void* Address, const TSharedPtr<F
 	{
 		return false;
 	}
-	int32 Count = 0;
-	for (TFieldIterator<FProperty> It(Type); It; ++It)
+	for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : (*Fields)->Values)
 	{
-		if (!ReadValue(**It, It->ContainerPtrToValuePtr<void>(Address), (*Fields)->TryGetField(It->GetName())))
+		const FProperty* Property = Field.Key.Len() < NAME_SIZE
+			? Type->FindPropertyByName(FName(*Field.Key, FNAME_Find)) : nullptr;
+		if (!Property || Property->ArrayDim != 1 || Property->HasAnyPropertyFlags(CPF_Deprecated | CPF_Transient)
+			|| !IsSupported(*Property) || !ReadValue(*Property, Property->ContainerPtrToValuePtr<void>(Address), Field.Value))
 		{
 			return false;
 		}
-		++Count;
 	}
-	return Count == (*Fields)->Values.Num();
+	return true;
 }
 
 TSharedPtr<FJsonObject> WriteProperties(const UObject& Object, FString& Error)

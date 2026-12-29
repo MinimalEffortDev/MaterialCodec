@@ -6,6 +6,7 @@
 #include "IContentBrowserSingleton.h"
 #include "IDesktopPlatform.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialInstanceConstant.h"
 #include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Paths.h"
@@ -33,7 +34,7 @@ namespace
 
 	void ExportMaterial(const FAssetData Asset)
 	{
-		UMaterial* Material = Cast<UMaterial>(Asset.GetAsset());
+		UMaterialInterface* Material = Cast<UMaterialInterface>(Asset.GetAsset());
 		FString Json;
 		FString Error;
 		if (!Material || !MaterialCodec::Export(*Material, Json, Error))
@@ -81,7 +82,7 @@ namespace
 			return;
 		}
 		FString Error;
-		TStrongObjectPtr<UMaterial> Decoded(MaterialCodec::Decode(Json, Error));
+		TStrongObjectPtr<UMaterialInterface> Decoded(MaterialCodec::Decode(Json, Error));
 		if (!Decoded)
 		{
 			ShowError(Error);
@@ -92,18 +93,19 @@ namespace
 		Config.DialogTitleOverride = LOCTEXT("Destination", "Create Material from JSON");
 		Config.DefaultPath = TEXT("/Game");
 		Config.DefaultAssetName = ObjectTools::SanitizeObjectName(FPaths::GetBaseFilename(Files[0]));
-		if (!Config.DefaultAssetName.StartsWith(TEXT("M_")))
+		const FString Prefix = Decoded->IsA<UMaterialInstanceConstant>() ? TEXT("MI_") : TEXT("M_");
+		if (!Config.DefaultAssetName.StartsWith(Prefix))
 		{
-			Config.DefaultAssetName = TEXT("M_") + Config.DefaultAssetName;
+			Config.DefaultAssetName = Prefix + Config.DefaultAssetName;
 		}
-		Config.AssetClassNames.Add(UMaterial::StaticClass()->GetClassPathName());
+		Config.AssetClassNames.Add(Decoded->GetClass()->GetClassPathName());
 		const FString ObjectPath = IContentBrowserSingleton::Get().CreateModalSaveAssetDialog(Config);
 		if (ObjectPath.IsEmpty())
 		{
 			return;
 		}
 
-		UMaterial* Material = MaterialCodec::CreateAsset(*Decoded, ObjectPath, Error);
+		UMaterialInterface* Material = MaterialCodec::CreateAsset(*Decoded, ObjectPath, Error);
 		if (!Material)
 		{
 			ShowError(Error);
@@ -136,7 +138,7 @@ private:
 	void RegisterMenus()
 	{
 		const FToolMenuOwnerScoped Owner(this);
-		UToolMenu* AssetMenu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(UMaterial::StaticClass());
+		UToolMenu* AssetMenu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(UMaterialInterface::StaticClass());
 		AssetMenu->FindOrAddSection(TEXT("MaterialCodec")).AddDynamicEntry(TEXT("MaterialCodec.ExportEntry"),
 			FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& Section)
 			{
@@ -145,8 +147,10 @@ private:
 				{
 					return;
 				}
-				const TArray<FAssetData> Materials = Context->GetSelectedAssetsOfType(UMaterial::StaticClass());
-				if (Materials.Num() == 1 && Context->SelectedAssets.Num() == 1)
+				const TArray<FAssetData> Materials = Context->GetSelectedAssetsOfType(UMaterialInterface::StaticClass());
+				if (Materials.Num() == 1 && Context->SelectedAssets.Num() == 1
+					&& (Materials[0].AssetClassPath == UMaterial::StaticClass()->GetClassPathName()
+						|| Materials[0].AssetClassPath == UMaterialInstanceConstant::StaticClass()->GetClassPathName()))
 				{
 					Section.AddMenuEntry(TEXT("MaterialCodec.Export"), LOCTEXT("Export", "Export Material to JSON"),
 						LOCTEXT("ExportTip", "Save this material graph as editable MaterialCodec JSON."), FSlateIcon(),

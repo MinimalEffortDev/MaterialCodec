@@ -4,18 +4,27 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionComment.h"
+#include "Materials/MaterialExpressionComposite.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionMaterialAttributeLayers.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialExpressionNamedReroute.h"
+#include "Materials/MaterialExpressionTextureSample.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialInstanceConstant.h"
 #include "Misc/PackageName.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
+#include "UObject/UnrealType.h"
 
 namespace MaterialCodec
 {
 namespace
 {
-	constexpr int32 SchemaVersion = 1;
+	constexpr int32 SchemaVersion = 2;
 	constexpr int32 MaxNodes = 4096;
 	constexpr int32 MaxIdLength = 128;
 
@@ -38,7 +47,8 @@ namespace
 		TEXT("Transform"), TEXT("TransformPosition"), TEXT("ScreenPosition"), TEXT("SceneDepth"),
 		TEXT("PixelDepth"), TEXT("DepthFade"), TEXT("SceneTexture"), TEXT("TwoSidedSign"), TEXT("Reroute"),
 		TEXT("MakeMaterialAttributes"), TEXT("BreakMaterialAttributes"), TEXT("BlendMaterialAttributes"),
-		TEXT("MaterialFunctionCall")
+		TEXT("MaterialFunctionCall"), TEXT("Custom"), TEXT("Composite"), TEXT("PinBase"),
+		TEXT("NamedRerouteDeclaration"), TEXT("NamedRerouteUsage"), TEXT("MaterialAttributeLayers")
 	};
 
 	struct FNode
@@ -143,7 +153,9 @@ namespace
 			return false;
 		}
 		const int32* Source = Indices.Find(Id);
-		if (!Source || !Nodes[*Source].Expression->GetOutputs().IsValidIndex(OutputIndex))
+		if (!Source || Nodes[*Source].Expression->IsA<UMaterialExpressionComposite>()
+			|| Nodes[*Source].Expression->IsA<UMaterialExpressionPinBase>()
+			|| !Nodes[*Source].Expression->GetOutputs().IsValidIndex(OutputIndex))
 		{
 			return false;
 		}
@@ -267,12 +279,289 @@ namespace
 	{
 		return ReadComponents(GetConstantComponents<T>(), &Value, Json);
 	}
+
+	bool SerializeDocument(const TSharedRef<FJsonObject>& Document, FString& Json, FString& Error)
+	{
+		const TSharedRef<TJsonWriter<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&Json);
+		if (!FJsonSerializer::Serialize(Document, Writer) || FTCHARToUTF8(*Json).Length() > MaxDocumentBytes)
+		{
+			Json.Reset();
+			Error = TEXT("The material could not be serialized within the JSON size limit.");
+			return false;
+		}
+		return true;
+	}
+
+	UMaterialExpression* ResolveNode(const FJsonObject& Json, const TCHAR* Key, const FNodeIndices& Indices, const TArray<FNode>& Nodes)
+	{
+		FString Id;
+		if (Json.TryGetStringField(Key, Id))
+		{
+			if (const int32* Index = Indices.Find(Id))
+			{
+				return Nodes[*Index].Expression;
+			}
+		}
+		return nullptr;
+	}
+
+	bool IsVirtualNode(const UMaterialExpression& Expression)
+	{
+		return Expression.IsA<UMaterialExpressionComposite>() || Expression.IsA<UMaterialExpressionPinBase>();
+	}
+
+	bool WriteStructure(UMaterialExpression& Expression, const FNodeIds& Ids, FJsonObject& Json)
+	{
+		if (Expression.SubgraphExpression)
+		{
+			const FString* Parent = Ids.Find(Expression.SubgraphExpression);
+			if (!Parent || !Expression.SubgraphExpression->IsA<UMaterialExpressionComposite>())
+			{
+				return false;
+			}
+			Json.SetStringField(TEXT("subgraph"), *Parent);
+		}
+		if (const UMaterialExpressionComposite* Composite = Cast<UMaterialExpressionComposite>(&Expression))
+		{
+			const FString* Input = Ids.Find(Composite->InputExpressions);
+			const FString* Output = Ids.Find(Composite->OutputExpressions);
+			if (!Input || !Output)
+			{
+				return false;
+			}
+			Json.SetStringField(TEXT("inputBase"), *Input);
+			Json.SetStringField(TEXT("outputBase"), *Output);
+		}
+		if (const UMaterialExpressionPinBase* Base = Cast<UMaterialExpressionPinBase>(&Expression))
+		{
+			TArray<TSharedPtr<FJsonValue>> Pins;
+			for (const FCompositeReroute& Pin : Base->ReroutePins)
+			{
+				const FString* Id = Ids.Find(Pin.Expression);
+				if (!Id)
+				{
+					return false;
+				}
+				TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
+				Item->SetStringField(TEXT("name"), PinName(Pin.Name));
+				Item->SetStringField(TEXT("node"), *Id);
+				Pins.Add(MakeShared<FJsonValueObject>(Item));
+			}
+			Json.SetArrayField(TEXT("ports"), MoveTemp(Pins));
+		}
+		if (const UMaterialExpressionNamedRerouteUsage* Usage = Cast<UMaterialExpressionNamedRerouteUsage>(&Expression))
+		{
+			const FString* Declaration = Ids.Find(Usage->Declaration);
+			if (!Declaration)
+			{
+				return false;
+			}
+			Json.SetStringField(TEXT("declaration"), *Declaration);
+		}
+		return true;
+	}
+
+	bool ReadParent(UMaterialExpression& Expression, const FJsonObject& Json, const FNodeIndices& Indices, const TArray<FNode>& Nodes)
+	{
+		if (!Json.HasField(TEXT("subgraph")))
+		{
+			return true;
+		}
+		Expression.SubgraphExpression = Cast<UMaterialExpressionComposite>(ResolveNode(Json, TEXT("subgraph"), Indices, Nodes));
+		return Expression.SubgraphExpression != nullptr;
+	}
+
+	bool ReadStructure(TArray<FNode>& Nodes, const FNodeIndices& Indices, FString& Error)
+	{
+		TSet<const UMaterialExpression*> AssignedBases;
+		TSet<const UMaterialExpression*> AssignedPorts;
+		for (FNode& Node : Nodes)
+		{
+			if (!ReadParent(*Node.Expression, *Node.Json, Indices, Nodes))
+			{
+				Error = FString::Printf(TEXT("Invalid subgraph for '%s'."), *Node.Id);
+				return false;
+			}
+		}
+		for (FNode& Node : Nodes)
+		{
+			if (UMaterialExpressionComposite* Composite = Cast<UMaterialExpressionComposite>(Node.Expression))
+			{
+				UMaterialExpressionPinBase* Input = Cast<UMaterialExpressionPinBase>(ResolveNode(*Node.Json, TEXT("inputBase"), Indices, Nodes));
+				UMaterialExpressionPinBase* Output = Cast<UMaterialExpressionPinBase>(ResolveNode(*Node.Json, TEXT("outputBase"), Indices, Nodes));
+				if (!Input || !Output || Input == Output || Input->SubgraphExpression != Composite || Output->SubgraphExpression != Composite
+					|| AssignedBases.Contains(Input) || AssignedBases.Contains(Output))
+				{
+					Error = FString::Printf(TEXT("Invalid pin bases for subgraph '%s'."), *Node.Id);
+					return false;
+				}
+				Composite->InputExpressions = Input;
+				Composite->OutputExpressions = Output;
+				Input->PinDirection = EGPD_Output;
+				Output->PinDirection = EGPD_Input;
+				AssignedBases.Add(Input);
+				AssignedBases.Add(Output);
+			}
+		}
+		for (int32 Index = 0; Index < Nodes.Num(); ++Index)
+		{
+			FNode& Node = Nodes[Index];
+			TSet<const UMaterialExpression*> Ancestors;
+			for (UMaterialExpression* Owner = Node.Expression; Owner; Owner = Owner->SubgraphExpression)
+			{
+				if (Ancestors.Contains(Owner))
+				{
+					Error = FString::Printf(TEXT("Subgraph hierarchy has a cycle at '%s'."), *Node.Id);
+					return false;
+				}
+				Ancestors.Add(Owner);
+			}
+			if (UMaterialExpressionPinBase* Base = Cast<UMaterialExpressionPinBase>(Node.Expression))
+			{
+				const TArray<TSharedPtr<FJsonValue>>* Ports = nullptr;
+				if (!AssignedBases.Contains(Base) || !Node.Json->TryGetArrayField(TEXT("ports"), Ports) || Ports->Num() > MaxNodes)
+				{
+					Error = FString::Printf(TEXT("Invalid ports for pin base '%s'."), *Node.Id);
+					return false;
+				}
+				for (const TSharedPtr<FJsonValue>& Port : *Ports)
+				{
+					const TSharedPtr<FJsonObject>* Item = nullptr;
+					FString Name;
+					UMaterialExpressionReroute* Reroute = nullptr;
+					if (Port->TryGetObject(Item) && (*Item)->TryGetStringField(TEXT("name"), Name) && Name.Len() < NAME_SIZE)
+					{
+						Reroute = Cast<UMaterialExpressionReroute>(ResolveNode(**Item, TEXT("node"), Indices, Nodes));
+					}
+					if (!Reroute || Reroute->SubgraphExpression != Base->SubgraphExpression || AssignedPorts.Contains(Reroute))
+					{
+						Error = FString::Printf(TEXT("Invalid gateway reroute for pin base '%s'."), *Node.Id);
+						return false;
+					}
+					AssignedPorts.Add(Reroute);
+					Base->ReroutePins.Emplace(FName(*Name), Reroute);
+				}
+				Base->Modify(false);
+			}
+			if (UMaterialExpressionNamedRerouteUsage* Usage = Cast<UMaterialExpressionNamedRerouteUsage>(Node.Expression))
+			{
+				FString DeclarationId;
+				Node.Json->TryGetStringField(TEXT("declaration"), DeclarationId);
+				const int32* DeclarationIndex = Indices.Find(DeclarationId);
+				UMaterialExpressionNamedRerouteDeclaration* Declaration = DeclarationIndex
+					? Cast<UMaterialExpressionNamedRerouteDeclaration>(Nodes[*DeclarationIndex].Expression) : nullptr;
+				if (!Declaration)
+				{
+					Error = FString::Printf(TEXT("Invalid named reroute declaration for '%s'."), *Node.Id);
+					return false;
+				}
+				Usage->SetDeclaration(Declaration);
+				++Node.Incoming;
+				Nodes[*DeclarationIndex].Dependents.Add(Index);
+			}
+		}
+		for (const FNode& Node : Nodes)
+		{
+			if (IsVirtualNode(*Node.Expression))
+			{
+				Node.Expression->GetOutputs();
+			}
+		}
+		return true;
+	}
+
+	bool IsLayerStackValid(const FMaterialLayersFunctionsRuntimeData& Layers, const FMaterialLayersFunctionsEditorOnlyData& EditorData)
+	{
+		const int32 Count = Layers.Layers.Num();
+		if (Count == 0)
+		{
+			return Layers.Blends.IsEmpty();
+		}
+		return Layers.Blends.Num() == Count - 1 && EditorData.LayerStates.Num() == Count
+			&& EditorData.LayerNames.Num() == Count && EditorData.LayerGuids.Num() == Count
+			&& EditorData.LayerLinkStates.Num() == Count;
+	}
+
+	UMaterialInstanceConstant* ReadInstance(const FJsonObject& Document, FString& Error)
+	{
+		const TSharedPtr<FJsonObject>* Settings = nullptr;
+		const TSharedPtr<FJsonObject>* StaticJson = nullptr;
+		if (!Document.TryGetObjectField(TEXT("settings"), Settings)
+			|| !Document.TryGetObjectField(TEXT("staticParameters"), StaticJson))
+		{
+			Error = TEXT("Material Instances require settings and staticParameters.");
+			return nullptr;
+		}
+		TStrongObjectPtr<UMaterialInstanceConstant> Instance(NewObject<UMaterialInstanceConstant>(GetTransientPackage(), NAME_None, RF_Transient));
+		FStaticParameterSet StaticParameters;
+		if (!ReadProperties(*Instance, **Settings, Error))
+		{
+			return nullptr;
+		}
+		if (!ReadComponents(FStaticParameterSetRuntimeData::StaticStruct(), &StaticParameters.GetRuntime(), (*StaticJson)->TryGetField(TEXT("runtime")))
+			|| !ReadComponents(FStaticParameterSetEditorOnlyData::StaticStruct(), &StaticParameters.EditorOnly, (*StaticJson)->TryGetField(TEXT("editor"))))
+		{
+			Error = TEXT("Invalid staticParameters fields.");
+			return nullptr;
+		}
+		if (!IsLayerStackValid(StaticParameters.MaterialLayers, StaticParameters.EditorOnly.MaterialLayers))
+		{
+			Error = TEXT("The static Material Layers stack has inconsistent layer and blend counts.");
+			return nullptr;
+		}
+		UMaterialInterface* Parent = Instance->Parent;
+		if (!Parent)
+		{
+			Error = TEXT("Material Instances require an existing parent asset in settings.Parent.");
+			return nullptr;
+		}
+		Instance->Parent = nullptr;
+		Instance->SetParentEditorOnly(Parent, false);
+		Instance->SetPermutationParameters(StaticParameters, Instance->BasePropertyOverrides);
+		return Instance.Get();
+	}
 }
 
-bool Export(UMaterial& Material, FString& Json, FString& Error)
+bool Export(UMaterialInterface& Asset, FString& Json, FString& Error)
 {
 	Json.Reset();
 	Error.Reset();
+	TSharedRef<FJsonObject> Document = MakeShared<FJsonObject>();
+	Document->SetStringField(TEXT("format"), TEXT("MaterialCodec"));
+	Document->SetNumberField(TEXT("version"), SchemaVersion);
+	Document->SetStringField(TEXT("name"), Asset.GetName());
+	const TSharedPtr<FJsonObject> Settings = WriteProperties(Asset, Error);
+	if (!Settings)
+	{
+		return false;
+	}
+	Document->SetObjectField(TEXT("settings"), Settings);
+	if (const UMaterialInstanceConstant* Instance = Cast<UMaterialInstanceConstant>(&Asset))
+	{
+		const FStaticParameterSet Parameters = Instance->GetStaticParameters();
+		const TSharedPtr<FJsonValue> Runtime = WriteComponents(FStaticParameterSetRuntimeData::StaticStruct(), &Parameters.GetRuntime());
+		const TSharedPtr<FJsonValue> Editor = WriteComponents(FStaticParameterSetEditorOnlyData::StaticStruct(), &Parameters.EditorOnly);
+		if (!Instance->Parent || !Runtime || !Editor)
+		{
+			Error = TEXT("The Material Instance needs an existing parent and encodable static parameters.");
+			return false;
+		}
+		Document->SetStringField(TEXT("kind"), TEXT("MaterialInstance"));
+		TSharedRef<FJsonObject> StaticParameters = MakeShared<FJsonObject>();
+		StaticParameters->SetField(TEXT("runtime"), Runtime);
+		StaticParameters->SetField(TEXT("editor"), Editor);
+		Document->SetObjectField(TEXT("staticParameters"), StaticParameters);
+		return SerializeDocument(Document, Json, Error);
+	}
+	UMaterial* BaseMaterial = Cast<UMaterial>(&Asset);
+	if (!BaseMaterial)
+	{
+		Error = TEXT("Select a Material or Material Instance Constant asset.");
+		return false;
+	}
+	UMaterial& Material = *BaseMaterial;
+	Document->SetStringField(TEXT("kind"), TEXT("Material"));
 	if (Material.GetExpressions().Num() > MaxNodes)
 	{
 		Error = TEXT("The material has too many nodes.");
@@ -294,7 +583,7 @@ bool Export(UMaterial& Material, FString& Json, FString& Error)
 		}
 		FString Type = Expression->GetClass()->GetName();
 		Type.RemoveFromStart(TEXT("MaterialExpression"));
-		if (FindNodeClass(Type) != Expression->GetClass() || Expression->SubgraphExpression)
+		if (FindNodeClass(Type) != Expression->GetClass())
 		{
 			Error = FString::Printf(TEXT("Unsupported node '%s' at (%d, %d)."), *Type,
 				Expression->MaterialExpressionEditorX, Expression->MaterialExpressionEditorY);
@@ -307,6 +596,10 @@ bool Export(UMaterial& Material, FString& Json, FString& Error)
 		}
 		Ids.Add(Expression, Id);
 		UsedIds.Add(Id);
+		if (IsVirtualNode(*Expression))
+		{
+			Expression->GetOutputs();
+		}
 	}
 
 	TArray<TSharedPtr<FJsonValue>> JsonNodes;
@@ -331,11 +624,16 @@ bool Export(UMaterial& Material, FString& Json, FString& Error)
 			return false;
 		}
 		Node->SetObjectField(TEXT("properties"), NodeProperties);
+		if (!WriteStructure(*Expression, Ids, *Node))
+		{
+			Error = FString::Printf(TEXT("Invalid graph structure for node '%s'."), *Id);
+			return false;
+		}
 		Node->SetArrayField(TEXT("inputNames"), DescribePins(*Expression, true));
 		Node->SetArrayField(TEXT("outputNames"), DescribePins(*Expression, false));
 
 		TArray<TSharedPtr<FJsonValue>> Links;
-		for (int32 Index = 0; const FExpressionInput* Input = Expression->GetInput(Index); ++Index)
+		for (int32 Index = 0; const FExpressionInput* Input = IsVirtualNode(*Expression) ? nullptr : Expression->GetInput(Index); ++Index)
 		{
 			if (!Input->IsConnected())
 			{
@@ -355,7 +653,7 @@ bool Export(UMaterial& Material, FString& Json, FString& Error)
 	}
 
 	TSharedRef<FJsonObject> Roots = MakeShared<FJsonObject>();
-	const UEnum* Properties = StaticEnum<EMaterialProperty>();
+	const UEnum* OutputProperties = StaticEnum<EMaterialProperty>();
 	for (int32 Index = 0; Index < MP_MAX; ++Index)
 	{
 		const FExpressionInput* Input = Material.GetExpressionInputForProperty(static_cast<EMaterialProperty>(Index));
@@ -363,7 +661,7 @@ bool Export(UMaterial& Material, FString& Json, FString& Error)
 		{
 			continue;
 		}
-		const FString Name = Properties->GetNameStringByValue(Index);
+		const FString Name = OutputProperties->GetNameStringByValue(Index);
 		TSharedPtr<FJsonObject> Link = WriteLink(*Input, Ids);
 		if (!Link)
 		{
@@ -393,32 +691,41 @@ bool Export(UMaterial& Material, FString& Json, FString& Error)
 		return false;
 	}
 
-	TSharedRef<FJsonObject> Document = MakeShared<FJsonObject>();
-	Document->SetStringField(TEXT("format"), TEXT("MaterialCodec"));
-	Document->SetNumberField(TEXT("version"), SchemaVersion);
-	Document->SetStringField(TEXT("name"), Material.GetName());
-	const TSharedPtr<FJsonObject> Settings = WriteProperties(Material, Error);
-	if (!Settings)
+	TArray<TSharedPtr<FJsonValue>> Comments;
+	for (UMaterialExpressionComment* Comment : Material.GetEditorComments())
+	{
+		if (!Comment)
+		{
+			continue;
+		}
+		TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
+		const TSharedPtr<FJsonObject> Properties = WriteProperties(*Comment, Error);
+		if (!Properties || !WriteStructure(*Comment, Ids, *Item))
+		{
+			Error = TEXT("Invalid graph comment or comment ownership.");
+			return false;
+		}
+		Item->SetNumberField(TEXT("x"), Comment->MaterialExpressionEditorX);
+		Item->SetNumberField(TEXT("y"), Comment->MaterialExpressionEditorY);
+		Item->SetNumberField(TEXT("width"), Comment->SizeX);
+		Item->SetNumberField(TEXT("height"), Comment->SizeY);
+		Item->SetObjectField(TEXT("properties"), Properties);
+		Comments.Add(MakeShared<FJsonValueObject>(Item));
+	}
+	const TSharedPtr<FJsonObject> EditorSettings = WriteProperties(*Material.GetEditorOnlyData(), Error);
+	if (!EditorSettings)
 	{
 		return false;
 	}
-	Document->SetObjectField(TEXT("settings"), Settings);
+	Document->SetObjectField(TEXT("editorSettings"), EditorSettings);
+	Document->SetArrayField(TEXT("comments"), MoveTemp(Comments));
 	Document->SetArrayField(TEXT("nodes"), MoveTemp(JsonNodes));
 	Document->SetObjectField(TEXT("outputs"), Roots);
 	Document->SetObjectField(TEXT("constants"), Constants);
-	const TSharedRef<TJsonWriter<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>> Writer =
-		TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&Json);
-	const bool bWritten = FJsonSerializer::Serialize(Document, Writer);
-	if (!bWritten || FTCHARToUTF8(*Json).Length() > MaxDocumentBytes)
-	{
-		Json.Reset();
-		Error = TEXT("The material could not be serialized within the JSON size limit.");
-		return false;
-	}
-	return true;
+	return SerializeDocument(Document, Json, Error);
 }
 
-UMaterial* Decode(const FString& Json, FString& Error)
+UMaterialInterface* Decode(const FString& Json, FString& Error)
 {
 	Error.Reset();
 	if (Json.Len() > MaxDocumentBytes || FTCHARToUTF8(*Json).Length() > MaxDocumentBytes)
@@ -435,16 +742,34 @@ UMaterial* Decode(const FString& Json, FString& Error)
 	}
 
 	FString Format;
-	int32 Version;
+	int32 Version = 0;
+	if (!Document->TryGetStringField(TEXT("format"), Format) || Format != TEXT("MaterialCodec")
+		|| !ReadInt(Document->TryGetField(TEXT("version")), Version) || (Version != 1 && Version != SchemaVersion))
+	{
+		Error = TEXT("Expected a MaterialCodec version 1 or 2 document.");
+		return nullptr;
+	}
+	if (Version == SchemaVersion)
+	{
+		FString Kind;
+		Document->TryGetStringField(TEXT("kind"), Kind);
+		if (Kind == TEXT("MaterialInstance"))
+		{
+			return ReadInstance(*Document, Error);
+		}
+		if (Kind != TEXT("Material"))
+		{
+			Error = TEXT("Expected document kind Material or MaterialInstance.");
+			return nullptr;
+		}
+	}
 	const TSharedPtr<FJsonObject>* Settings = nullptr;
 	const TSharedPtr<FJsonObject>* Roots = nullptr;
 	const TArray<TSharedPtr<FJsonValue>>* JsonNodes = nullptr;
-	if (!Document->TryGetStringField(TEXT("format"), Format) || Format != TEXT("MaterialCodec")
-		|| !ReadInt(Document->TryGetField(TEXT("version")), Version) || Version != SchemaVersion
-		|| !Document->TryGetObjectField(TEXT("settings"), Settings) || !Document->TryGetObjectField(TEXT("outputs"), Roots)
+	if (!Document->TryGetObjectField(TEXT("settings"), Settings) || !Document->TryGetObjectField(TEXT("outputs"), Roots)
 		|| !Document->TryGetArrayField(TEXT("nodes"), JsonNodes) || JsonNodes->Num() > MaxNodes)
 	{
-		Error = TEXT("Expected a MaterialCodec version 1 document with settings, outputs and at most 4096 nodes.");
+		Error = TEXT("Expected settings, outputs and at most 4096 nodes.");
 		return nullptr;
 	}
 	TStrongObjectPtr<UMaterial> Material(NewObject<UMaterial>(GetTransientPackage(), NAME_None, RF_Transient));
@@ -457,6 +782,16 @@ UMaterial* Decode(const FString& Json, FString& Error)
 	{
 		Error = TEXT("NumCustomizedUVs must be between 0 and 8.");
 		return nullptr;
+	}
+	if (Document->HasField(TEXT("editorSettings")))
+	{
+		const TSharedPtr<FJsonObject>* EditorSettings = nullptr;
+		if (!Document->TryGetObjectField(TEXT("editorSettings"), EditorSettings)
+			|| !ReadProperties(*Material->GetEditorOnlyData(), **EditorSettings, Error))
+		{
+			Error = TEXT("Invalid editorSettings. ") + Error;
+			return nullptr;
+		}
 	}
 
 	TArray<FNode> Nodes;
@@ -479,7 +814,8 @@ UMaterial* Decode(const FString& Json, FString& Error)
 			return nullptr;
 		}
 		UClass* Class = FindNodeClass(Type);
-		if (!Class || !Class->GetDefaultObject<UMaterialExpression>()->IsAllowedIn(Material.Get()))
+		if (!Class || (Class != UMaterialExpressionPinBase::StaticClass()
+			&& !Class->GetDefaultObject<UMaterialExpression>()->IsAllowedIn(Material.Get())))
 		{
 			Error = FString::Printf(TEXT("Unsupported type '%s' for node '%s'."), *Type, *Id);
 			return nullptr;
@@ -501,11 +837,34 @@ UMaterial* Decode(const FString& Json, FString& Error)
 				return nullptr;
 			}
 		}
-		if (!CheckPinNames(**NodeJson, TEXT("inputNames"), DescribePins(*Expression, true))
-			|| !CheckPinNames(**NodeJson, TEXT("outputNames"), DescribePins(*Expression, false)))
+		if (UMaterialExpressionCustom* Custom = Cast<UMaterialExpressionCustom>(Expression))
 		{
-			Error = FString::Printf(TEXT("Pin signature has changed for node '%s'."), *Id);
-			return nullptr;
+			for (const FString& Path : Custom->IncludeFilePaths)
+			{
+				if (!Path.StartsWith(TEXT("/")) || Path.Contains(TEXT("..")) || Path.Contains(TEXT("\\")))
+				{
+					Error = FString::Printf(TEXT("Custom node '%s' requires virtual shader include paths."), *Id);
+					return nullptr;
+				}
+			}
+			Custom->RebuildOutputs();
+		}
+		if (const UMaterialExpressionMaterialAttributeLayers* Layers = Cast<UMaterialExpressionMaterialAttributeLayers>(Expression))
+		{
+			if (!IsLayerStackValid(Layers->DefaultLayers, Layers->DefaultLayers.EditorOnly))
+			{
+				Error = FString::Printf(TEXT("Invalid Material Layers stack on node '%s'."), *Id);
+				return nullptr;
+			}
+		}
+		if (UMaterialExpressionTextureSample* Sample = Cast<UMaterialExpressionTextureSample>(Expression))
+		{
+			Sample->ApplyChannelNames();
+		}
+		if (Expression->IsA<UMaterialExpressionVectorParameter>())
+		{
+			FPropertyChangedEvent Changed(Expression->GetClass()->FindPropertyByName(TEXT("ChannelNames")));
+			Expression->PostEditChangeProperty(Changed);
 		}
 		FGuid Guid;
 		if (FGuid::Parse(Id, Guid) && Guid.IsValid())
@@ -518,12 +877,23 @@ UMaterial* Decode(const FString& Json, FString& Error)
 		Node.Expression = Expression;
 		Node.Json = *NodeJson;
 	}
+	if (!ReadStructure(Nodes, Indices, Error))
+	{
+		return nullptr;
+	}
 
 	for (int32 Index = 0; Index < Nodes.Num(); ++Index)
 	{
 		FNode& Node = Nodes[Index];
 		const TArray<TSharedPtr<FJsonValue>>* Links = nullptr;
-		const int32 InputCount = DescribePins(*Node.Expression, true).Num();
+		const TArray<TSharedPtr<FJsonValue>> Inputs = DescribePins(*Node.Expression, true);
+		if (!CheckPinNames(*Node.Json, TEXT("inputNames"), Inputs)
+			|| !CheckPinNames(*Node.Json, TEXT("outputNames"), DescribePins(*Node.Expression, false)))
+		{
+			Error = FString::Printf(TEXT("Pin signature has changed for node '%s'."), *Node.Id);
+			return nullptr;
+		}
+		const int32 InputCount = IsVirtualNode(*Node.Expression) ? 0 : Inputs.Num();
 		if (!Node.Json->TryGetArrayField(TEXT("links"), Links) || Links->Num() > InputCount)
 		{
 			Error = FString::Printf(TEXT("Invalid links array for node '%s'."), *Node.Id);
@@ -549,6 +919,37 @@ UMaterial* Decode(const FString& Json, FString& Error)
 	{
 		Error = TEXT("The material graph contains a cycle.");
 		return nullptr;
+	}
+	if (Document->HasField(TEXT("comments")))
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Comments = nullptr;
+		if (!Document->TryGetArrayField(TEXT("comments"), Comments) || Comments->Num() > MaxNodes)
+		{
+			Error = TEXT("Invalid graph comments array.");
+			return nullptr;
+		}
+		for (const TSharedPtr<FJsonValue>& Item : *Comments)
+		{
+			const TSharedPtr<FJsonObject>* CommentJson = nullptr;
+			const TSharedPtr<FJsonObject>* Properties = nullptr;
+			int32 X = 0, Y = 0, Width = 0, Height = 0;
+			if (!Item->TryGetObject(CommentJson) || !ReadInt((*CommentJson)->TryGetField(TEXT("x")), X)
+				|| !ReadInt((*CommentJson)->TryGetField(TEXT("y")), Y)
+				|| !ReadInt((*CommentJson)->TryGetField(TEXT("width")), Width) || Width <= 0
+				|| !ReadInt((*CommentJson)->TryGetField(TEXT("height")), Height) || Height <= 0
+				|| !(*CommentJson)->TryGetObjectField(TEXT("properties"), Properties))
+			{
+				Error = TEXT("Invalid graph comment.");
+				return nullptr;
+			}
+			UMaterialExpressionComment* Comment = UMaterialEditingLibrary::AddCommentBox(Material.Get(), FString(), X, Y, Width, Height);
+			if (!Comment || !ReadParent(*Comment, **CommentJson, Indices, Nodes) || !ReadProperties(*Comment, **Properties, Error))
+			{
+				Error = TEXT("Invalid graph comment. ") + Error;
+				return nullptr;
+			}
+			Comment->bCommentBubbleVisible = Comment->bCommentBubbleVisible_InDetailsPanel;
+		}
 	}
 
 	const UEnum* MaterialProperties = StaticEnum<EMaterialProperty>();
@@ -588,7 +989,7 @@ UMaterial* Decode(const FString& Json, FString& Error)
 	return Material.Get();
 }
 
-UMaterial* CreateAsset(UMaterial& Decoded, const FString& ObjectPath, FString& Error)
+UMaterialInterface* CreateAsset(UMaterialInterface& Decoded, const FString& ObjectPath, FString& Error)
 {
 	Error.Reset();
 	const FString PackageName = FPackageName::ObjectPathToPackageName(ObjectPath);
@@ -605,11 +1006,25 @@ UMaterial* CreateAsset(UMaterial& Decoded, const FString& ObjectPath, FString& E
 		return nullptr;
 	}
 	UPackage* Package = CreatePackage(*PackageName);
-	UMaterial* Material = CastChecked<UMaterial>(
+	UMaterialInterface* Material = CastChecked<UMaterialInterface>(
 		StaticDuplicateObject(&Decoded, Package, *AssetName, RF_AllFlags & ~RF_Transient));
 	Material->SetFlags(RF_Public | RF_Standalone | RF_Transactional);
-	const TArray<FString> Errors = UMaterialEditingLibrary::RecompileMaterial(Material);
-	Error = FString::Join(Errors, TEXT("\n"));
+	if (UMaterial* Base = Cast<UMaterial>(Material))
+	{
+		for (UMaterialExpression* Expression : Base->GetExpressions())
+		{
+			if (UMaterialExpressionNamedRerouteUsage* Usage = Cast<UMaterialExpressionNamedRerouteUsage>(Expression))
+			{
+				Usage->SetDeclaration(Usage->Declaration);
+			}
+		}
+		const TArray<FString> Errors = UMaterialEditingLibrary::RecompileMaterial(Base);
+		Error = FString::Join(Errors, TEXT("\n"));
+	}
+	else if (UMaterialInstanceConstant* Instance = Cast<UMaterialInstanceConstant>(Material))
+	{
+		UMaterialEditingLibrary::UpdateMaterialInstance(Instance);
+	}
 	FAssetRegistryModule::AssetCreated(Material);
 	Material->MarkPackageDirty();
 	return Material;
