@@ -31,7 +31,8 @@ namespace
 		return StructuredTypes.Contains(Type->GetFName())
 			|| Type == TBaseStructure<FLinearColor>::Get() || Type == TBaseStructure<FColor>::Get()
 			|| Type == TBaseStructure<FVector2D>::Get() || Type == TBaseStructure<FVector>::Get()
-			|| Type == TBaseStructure<FVector4>::Get() || Type == TVariantStructure<FVector4d>::Get();
+			|| Type == TBaseStructure<FVector4>::Get() || Type == TVariantStructure<FVector4d>::Get()
+			|| Type == TVariantStructure<FVector4f>::Get();
 	}
 
 	bool IsAssetType(const UClass* Class)

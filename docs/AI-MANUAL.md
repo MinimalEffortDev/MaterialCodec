@@ -1,13 +1,14 @@
 # MaterialCodec manual for AI agents
 
-MaterialCodec exchanges Unreal Engine 5.9 Material graphs and Material Instance Constant overrides as JSON. Use the export from the target project as the starting point. It supplies the exact node types, editable properties, pin layouts, and asset paths used by that project.
+MaterialCodec exchanges Unreal Engine 5.9 Material graphs, Material Instance Constant overrides, and Material Function graphs as JSON. For edits, start from an export from the target project. It supplies the exact node types, editable properties, pin layouts, and asset paths used by that project.
 
-## Analyze or edit a material
+## Create, analyze, or edit a material asset
 
-1. For analysis, start at the requested entry in `outputs` and follow each referenced node's `links` upstream. Resolve IDs through `nodes`. Check `constants` for direct material input defaults. Consider the material domain, blend mode, and whether the graph uses Material Attributes before describing what an output does.
-2. For edits, change only the properties or links necessary for the request. For example, if `MP_Roughness` links to a dedicated `ScalarParameter`, edit its `properties.DefaultValue`. If the node feeds other inputs, changing it affects those consumers too. For an edit scoped to one output, keep shared branches intact and use a separate supported node if needed.
-3. Check the full document for valid JSON, unique IDs, valid pin indices, at most one link per destination pin, resolved asset references, and an acyclic graph. Preserve values outside the request and supply the complete revised JSON for import. Keep the source export available for comparison.
-4. Prefer the commandlet for an unattended workflow. Use `Validate` first, then use `Import` with a new asset path when requested. In the editor, **Tools → Import Material from JSON…** creates the same asset and lets you review it before saving. Report whether you validated the JSON, imported the asset, or verified shader compilation.
+1. For new assets, select the document kind and use the examples in this manual. Author dependency assets first. A function call and a material instance require an existing function or parent before validation or import.
+2. For analysis, start at the requested entry in `outputs` and follow each referenced node's `links` upstream. Resolve IDs through `nodes`. Check `constants` for direct material input defaults. Consider the material domain, blend mode, and whether the graph uses Material Attributes before describing what an output does.
+3. For edits, change only the properties or links necessary for the request. For example, if `MP_Roughness` links to a dedicated `ScalarParameter`, edit its `properties.DefaultValue`. If the node feeds other inputs, changing it affects those consumers too. For an edit scoped to one output, keep shared branches intact and use a separate supported node if needed.
+4. Check the full document for valid JSON, unique IDs, valid pin indices, at most one link per destination pin, resolved asset references, and an acyclic graph. Preserve values outside the request and supply the complete revised JSON for import. Keep the source export available for comparison.
+5. Prefer the commandlet for an unattended workflow. Use `Validate` first, then use `Import` with a new asset path when requested. In the editor, **Tools → Import Material from JSON…** creates the same asset and lets you review it before saving. Report whether you validated the JSON, imported the asset, or verified shader compilation.
 
 When a texture, Material Function, static branch selection, or runtime input determines a result, describe that dependency. The JSON contains references and default values. Inspect the referenced project assets or rendered output when the task needs their actual contents or behavior.
 
@@ -28,16 +29,23 @@ $revised = 'C:\Work\MyProject\Saved\Revised.json'
 
 Exit code zero indicates success. A nonzero code comes with diagnostics in the Unreal log. Export requires a new JSON filename. Validate resolves asset references and rebuilds a transient graph. Import saves a new Unreal asset package. A run with `-nullrhi` skips GPU shader compilation. For shader review, open the asset in the Material Editor or run the import with rendering enabled using `-AllowCommandletRendering` and without `-nullrhi`.
 
+Use `-Mode=Arrange` to space and arrange nodes, `-Mode=Reroute` to replace long numeric wires with Named Reroutes, or `-Mode=Cleanup` to run both in that order. These modes accept a Material or Material Function graph. Choose one input (`-Asset` or `-Json`) and one new output (`-OutputAsset` or `-OutputJson`). The default scope includes root and collapsed graphs. Pass `-Graph=Root` or a Composite node GUID to restrict it. Use `-Nodes=<GUID>,<GUID>` for specific nodes; `Output` refers to the base Material root node. For targeted edits, use node IDs from an export or assign valid GUIDs in JSON you author. A reroute with a node selection requires both endpoints in that selection. Headless layout uses estimated node dimensions.
+
+```powershell
+& $ue $project -run=MaterialCodec -Mode=Cleanup "-Json=$revised" '-OutputJson=C:\Work\MyProject\Saved\Clean.json' -unattended -nullrhi -stdout
+& $ue $project -run=MaterialCodec -Mode=Cleanup '-Asset=/Game/Materials/M_Example.M_Example' '-OutputAsset=/Game/Materials/M_Example_Clean.M_Example_Clean' -unattended -nullrhi -stdout
+```
+
 ## Document structure
 
 | Field | Meaning |
 | --- | --- |
 | `format` | Required string `MaterialCodec`. |
 | `version` | `2` for new exports. The importer still accepts v1 base Material JSON. |
-| `kind` | In v2, `Material` or `MaterialInstance`. A v1 document describes a base Material. |
+| `kind` | In v2, `Material`, `MaterialInstance`, or `MaterialFunction`. A v1 document describes a base Material. |
 | `name` | Informational name. The user chooses the destination asset name during import. |
 | `settings` | Required object of editable Material properties such as `TwoSided`, `BlendMode`, or `bUseMaterialAttributes`. |
-| `nodes` | Required for a base Material. Array of supported expression nodes. |
+| `nodes` | Required for a Material or Material Function. Array of supported expression nodes. |
 | `outputs` | Required for a base Material. Object mapping Unreal `MP_*` input names to source node pins. |
 | `constants` | Optional object mapping supported `MP_*` input names to explicitly enabled constant defaults. An absent key leaves the engine default in place. |
 
@@ -79,7 +87,61 @@ This v2 graph connects a scalar parameter to Roughness. To change the default ro
 }
 ```
 
-## Material Instances and advanced graphs
+## Authoring Material Instances and Functions
+
+For a new instance of an existing Material, use its full object path in `settings.Parent`. Add only the intended local overrides. For example, this assumes the parent defines a global scalar parameter called Roughness.
+
+```json
+{
+  "format": "MaterialCodec",
+  "version": 2,
+  "kind": "MaterialInstance",
+  "name": "MI_RoughnessExample",
+  "settings": {
+    "Parent": "/Game/Materials/M_RoughnessExample.M_RoughnessExample",
+    "ScalarParameterValues": [
+      {
+        "ParameterInfo": { "Name": "Roughness", "Association": "GlobalParameter", "Index": -1 },
+        "ParameterValue": 0.65
+      }
+    ]
+  },
+  "staticParameters": { "runtime": {}, "editor": {} }
+}
+```
+
+A Material Function uses `kind: "MaterialFunction"` and `functionType` of `Function`, `Layer`, or `LayerBlend`. Add `FunctionInput` and `FunctionOutput` nodes instead of a Material root `outputs` object. Connect each FunctionOutput's input 0 to the result it should expose. Preserve each exported `pinId` when editing pins, even if you rename a pin. When authoring a new function, omit `pinId` for automatic generation or supply a unique GUID per pin. Layer and Layer Blend graphs must meet Unreal's Material Attributes input and output requirements.
+
+```json
+{
+  "format": "MaterialCodec",
+  "version": 2,
+  "kind": "MaterialFunction",
+  "functionType": "Function",
+  "name": "MF_PassThrough",
+  "settings": { "Description": "Pass through a scalar value." },
+  "nodes": [
+    {
+      "id": "incoming",
+      "type": "FunctionInput",
+      "x": -240,
+      "y": 0,
+      "properties": { "InputName": "Value", "InputType": "FunctionInput_Scalar" },
+      "links": []
+    },
+    {
+      "id": "result",
+      "type": "FunctionOutput",
+      "x": 240,
+      "y": 0,
+      "properties": { "OutputName": "Result" },
+      "links": [{ "input": 0, "node": "incoming", "output": 0 }]
+    }
+  ]
+}
+```
+
+## Advanced graph details
 
 - **Material Instances.** `settings.Parent` is the existing parent asset's object path. Arrays such as `ScalarParameterValues` and `TextureParameterValues` hold local overrides. Identify an override by its type and `ParameterInfo` fields `Name`, `Association`, and `Index`. Preserve its `ExpressionGUID` and other metadata. An absent override is inherited. `staticParameters` carries static switches, component masks, and layer data. `settings.BasePropertyOverrides` pairs override flags with values.
 - **Custom HLSL.** `properties` includes `Code`, `Preamble`, `Inputs`, `OutputType`, `AdditionalOutputs`, `AdditionalDefines`, and `IncludeFilePaths`. Input order follows `Inputs`; wire values belong in `links`. Output index 0 is the primary output. Use existing virtual shader include paths and verify compilation with rendering.
@@ -91,6 +153,6 @@ This v2 graph connects a scalar parameter to Roughness. To change the default ro
 ## Import limits and errors
 
 - The importer accepts up to 4,096 nodes and 16 MiB of JSON. It rejects unknown node types, unknown or unsupported editable properties, invalid values, unresolved asset paths, invalid connections, duplicate IDs, and cycles.
-- The instance format is for Material Instance Constant assets. The plugin's supported node list and reflected property types define the current conversion scope. External texture data and function graphs remain in their referenced assets.
+- The instance format is for Material Instance Constant assets. The plugin's supported node list and reflected property types define the current conversion scope. External texture data and referenced function graphs stay in separate assets. Export a function asset directly to analyze or change its internal graph.
 - Import creates a new Material package. If the destination exists, choose another package path.
 - A successful JSON validation does not establish shader validity. When the editor reports compile errors, inspect the new Material and its dependencies, then fix the graph before saving.

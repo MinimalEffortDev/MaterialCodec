@@ -2,13 +2,13 @@
 
 #include "CoreMinimal.h"
 
-class UMaterialInterface;
+class UObject;
 
 namespace MaterialCodec
 {
 	constexpr int32 MaxDocumentBytes = 16 * 1024 * 1024;
 
-	bool Export(UMaterialInterface& Material, FString& Json, FString& Error);
-	UMaterialInterface* Decode(const FString& Json, FString& Error);
-	UMaterialInterface* CreateAsset(UMaterialInterface& Decoded, const FString& ObjectPath, FString& Error);
+	bool Export(UObject& Material, FString& Json, FString& Error);
+	UObject* Decode(const FString& Json, FString& Error);
+	UObject* CreateAsset(UObject& Decoded, const FString& ObjectPath, FString& Error);
 }

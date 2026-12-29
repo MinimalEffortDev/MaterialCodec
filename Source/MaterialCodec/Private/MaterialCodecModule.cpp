@@ -1,4 +1,5 @@
 #include "MaterialCodec.h"
+#include "MaterialCodecGraphCleanup.h"
 
 #include "ContentBrowserMenuContexts.h"
 #include "DesktopPlatformModule.h"
@@ -6,6 +7,9 @@
 #include "IContentBrowserSingleton.h"
 #include "IDesktopPlatform.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialFunction.h"
+#include "Materials/MaterialFunctionMaterialLayer.h"
+#include "Materials/MaterialFunctionMaterialLayerBlend.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
@@ -34,7 +38,7 @@ namespace
 
 	void ExportMaterial(const FAssetData Asset)
 	{
-		UMaterialInterface* Material = Cast<UMaterialInterface>(Asset.GetAsset());
+		UObject* Material = Asset.GetAsset();
 		FString Json;
 		FString Error;
 		if (!Material || !MaterialCodec::Export(*Material, Json, Error))
@@ -82,7 +86,7 @@ namespace
 			return;
 		}
 		FString Error;
-		TStrongObjectPtr<UMaterialInterface> Decoded(MaterialCodec::Decode(Json, Error));
+		TStrongObjectPtr<UObject> Decoded(MaterialCodec::Decode(Json, Error));
 		if (!Decoded)
 		{
 			ShowError(Error);
@@ -93,7 +97,8 @@ namespace
 		Config.DialogTitleOverride = LOCTEXT("Destination", "Create Material from JSON");
 		Config.DefaultPath = TEXT("/Game");
 		Config.DefaultAssetName = ObjectTools::SanitizeObjectName(FPaths::GetBaseFilename(Files[0]));
-		const FString Prefix = Decoded->IsA<UMaterialInstanceConstant>() ? TEXT("MI_") : TEXT("M_");
+		const FString Prefix = Decoded->IsA<UMaterialFunction>() ? TEXT("MF_")
+			: Decoded->IsA<UMaterialInstanceConstant>() ? TEXT("MI_") : TEXT("M_");
 		if (!Config.DefaultAssetName.StartsWith(Prefix))
 		{
 			Config.DefaultAssetName = Prefix + Config.DefaultAssetName;
@@ -105,7 +110,7 @@ namespace
 			return;
 		}
 
-		UMaterialInterface* Material = MaterialCodec::CreateAsset(*Decoded, ObjectPath, Error);
+		UObject* Material = MaterialCodec::CreateAsset(*Decoded, ObjectPath, Error);
 		if (!Material)
 		{
 			ShowError(Error);
@@ -116,6 +121,31 @@ namespace
 		{
 			ShowError(TEXT("The material was created with shader compile errors. Review it before saving.\n\n") + Error);
 		}
+	}
+
+	void RegisterExportMenu(UClass* TargetClass)
+	{
+		UToolMenu* AssetMenu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(TargetClass);
+		AssetMenu->FindOrAddSection(TEXT("MaterialCodec")).AddDynamicEntry(TEXT("MaterialCodec.ExportEntry"),
+			FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& Section)
+			{
+				const UContentBrowserAssetContextMenuContext* Context = Section.FindContext<UContentBrowserAssetContextMenuContext>();
+				if (!Context || Context->SelectedAssets.Num() != 1)
+				{
+					return;
+				}
+				const FAssetData& Asset = Context->SelectedAssets[0];
+				if (Asset.AssetClassPath == UMaterial::StaticClass()->GetClassPathName()
+					|| Asset.AssetClassPath == UMaterialInstanceConstant::StaticClass()->GetClassPathName()
+					|| Asset.AssetClassPath == UMaterialFunction::StaticClass()->GetClassPathName()
+					|| Asset.AssetClassPath == UMaterialFunctionMaterialLayer::StaticClass()->GetClassPathName()
+					|| Asset.AssetClassPath == UMaterialFunctionMaterialLayerBlend::StaticClass()->GetClassPathName())
+				{
+					Section.AddMenuEntry(TEXT("MaterialCodec.Export"), LOCTEXT("Export", "Export Material to JSON"),
+						LOCTEXT("ExportTip", "Save this material asset as editable MaterialCodec JSON."), FSlateIcon(),
+						FUIAction(FExecuteAction::CreateStatic(&ExportMaterial, Asset)));
+				}
+			}));
 	}
 }
 
@@ -138,25 +168,9 @@ private:
 	void RegisterMenus()
 	{
 		const FToolMenuOwnerScoped Owner(this);
-		UToolMenu* AssetMenu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(UMaterialInterface::StaticClass());
-		AssetMenu->FindOrAddSection(TEXT("MaterialCodec")).AddDynamicEntry(TEXT("MaterialCodec.ExportEntry"),
-			FNewToolMenuSectionDelegate::CreateLambda([](FToolMenuSection& Section)
-			{
-				const UContentBrowserAssetContextMenuContext* Context = Section.FindContext<UContentBrowserAssetContextMenuContext>();
-				if (!Context)
-				{
-					return;
-				}
-				const TArray<FAssetData> Materials = Context->GetSelectedAssetsOfType(UMaterialInterface::StaticClass());
-				if (Materials.Num() == 1 && Context->SelectedAssets.Num() == 1
-					&& (Materials[0].AssetClassPath == UMaterial::StaticClass()->GetClassPathName()
-						|| Materials[0].AssetClassPath == UMaterialInstanceConstant::StaticClass()->GetClassPathName()))
-				{
-					Section.AddMenuEntry(TEXT("MaterialCodec.Export"), LOCTEXT("Export", "Export Material to JSON"),
-						LOCTEXT("ExportTip", "Save this material graph as editable MaterialCodec JSON."), FSlateIcon(),
-						FUIAction(FExecuteAction::CreateStatic(&ExportMaterial, Materials[0])));
-				}
-			}));
+		MaterialCodec::GraphCleanup::RegisterMenus();
+		RegisterExportMenu(UMaterialInterface::StaticClass());
+		RegisterExportMenu(UMaterialFunction::StaticClass());
 
 		UToolMenu* ToolsMenu = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.MainMenu.Tools"));
 		ToolsMenu->FindOrAddSection(TEXT("MaterialCodec")).AddMenuEntry(TEXT("MaterialCodec.Import"),

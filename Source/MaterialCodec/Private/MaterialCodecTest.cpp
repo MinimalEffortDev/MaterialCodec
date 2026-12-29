@@ -16,6 +16,9 @@
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionTextureSample.h"
 #include "Materials/MaterialFunctionInterface.h"
+#include "Materials/MaterialFunction.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
+#include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Misc/AutomationTest.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -247,6 +250,69 @@ bool FMaterialCodecAdvancedTest::RunTest(const FString& Parameters)
 	{
 		TestEqual(TEXT("Static switch name"), Restored.StaticSwitchParameters[0].ParameterInfo.Name, FName(TEXT("CodecSwitch")));
 		TestTrue(TEXT("Static switch value"), Restored.StaticSwitchParameters[0].Value);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaterialCodecFunctionTest, "MaterialCodec.FunctionRoundTrip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMaterialCodecFunctionTest::RunTest(const FString& Parameters)
+{
+	const FString Graph = TEXT(R"JSON({
+		"format":"MaterialCodec", "version":2, "kind":"MaterialFunction", "functionType":"Function",
+		"settings":{"bExposeToLibrary":true},
+		"nodes":[
+			{"id":"incoming","type":"FunctionInput","x":-250,"y":0,
+				"pinId":"11111111-1111-1111-1111-111111111111",
+				"properties":{"InputName":"Strength","InputType":"FunctionInput_Scalar",
+					"PreviewValue":{"X":0.7,"Y":0,"Z":0,"W":0},"bUsePreviewValueAsDefault":true},"links":[]},
+			{"id":"outgoing","type":"FunctionOutput","x":260,"y":0,
+				"pinId":"22222222-2222-2222-2222-222222222222","properties":{"OutputName":"Result"},
+				"links":[{"input":0,"node":"incoming","output":0}]}
+		]
+	})JSON");
+	FString Error;
+	TStrongObjectPtr<UMaterialFunction> Authored(Cast<UMaterialFunction>(MaterialCodec::Decode(Graph, Error)));
+	if (!Authored)
+	{
+		AddError(Error);
+		return false;
+	}
+	const FString Name = TEXT("MaterialCodecFunctionTest_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString Path = TEXT("/Game/") + Name + TEXT(".") + Name;
+	UMaterialFunction* Asset = Cast<UMaterialFunction>(MaterialCodec::CreateAsset(*Authored, Path, Error));
+	if (!Asset)
+	{
+		AddError(Error);
+		return false;
+	}
+	FString Exported;
+	if (!MaterialCodec::Export(*Asset, Exported, Error))
+	{
+		AddError(Error);
+		return false;
+	}
+	TStrongObjectPtr<UMaterialFunction> Restored(Cast<UMaterialFunction>(MaterialCodec::Decode(Exported, Error)));
+	if (!Restored || !TestEqual(TEXT("Function node count"), Restored->GetExpressions().Num(), 2))
+	{
+		AddError(Error);
+		return false;
+	}
+	const UMaterialExpressionFunctionInput* Input = CastChecked<UMaterialExpressionFunctionInput>(Restored->GetExpressions()[0]);
+	const UMaterialExpressionFunctionOutput* Output = CastChecked<UMaterialExpressionFunctionOutput>(Restored->GetExpressions()[1]);
+	TestTrue(TEXT("Function library setting survives import"), Restored->bExposeToLibrary != 0);
+	TestEqual(TEXT("Input pin ID is stable"), Input->Id, FGuid(0x11111111, 0x11111111, 0x11111111, 0x11111111));
+	TestEqual(TEXT("Output pin ID is stable"), Output->Id, FGuid(0x22222222, 0x22222222, 0x22222222, 0x22222222));
+	TestEqual(TEXT("Scalar input default"), Input->PreviewValue.X, 0.7f);
+	TestTrue(TEXT("Function output points to the input node"), Output->A.Expression == Input);
+
+	TStrongObjectPtr<UMaterial> CallingMaterial(NewObject<UMaterial>(GetTransientPackage(), NAME_None, RF_Transient));
+	UMaterialExpressionMaterialFunctionCall* Call = UMaterialEditingLibrary::CreateMaterialFunctionCall(CallingMaterial.Get(), Asset);
+	if (TestNotNull(TEXT("The imported function is callable"), Call))
+	{
+		TestEqual(TEXT("The caller sees the input name"), Call->GetInputNameWithType(0, false), FName(TEXT("Strength")));
+		TestEqual(TEXT("The caller sees the output name"), Call->GetOutputs()[0].OutputName, FName(TEXT("Result")));
 	}
 	return true;
 }
