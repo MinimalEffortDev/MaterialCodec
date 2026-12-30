@@ -11,8 +11,8 @@ Unreal Engine 5.9의 Material, Material Instance Constant, Material Function을 
 
 ### Material Editor에서 노드 정리
 
-- **Arrange Nodes**는 데이터 흐름이 왼쪽에서 오른쪽으로 읽히도록 노드를 열로 배치하고, 노드 크기에 맞춰 간격을 확보합니다. Material 출력과 서브그래프 입출력 노드는 기준 위치에 둡니다. 코멘트 박스와 박스에 걸친 노드의 위치도 보존합니다.
-- **Reroute Long Wires**는 한 출력에서 멀리 뻗는 여러 숫자 와이어나 특히 긴 단일 와이어를 Named Reroute로 바꿉니다. 같은 출력에서 변환한 와이어는 선언을 공유하며, 짧은 와이어는 직접 연결로 유지합니다.
+- **Arrange Nodes**는 데이터 흐름을 왼쪽에서 오른쪽으로 배치하고, 제목과 핀, 미리보기와 펼친 Custom 코드의 크기에 맞춰 간격을 확보합니다. 한 노드에 모이는 입력은 핀 순서대로 배치하고 입력 열의 가운데를 받는 노드에 맞춥니다. Material 출력, 서브그래프 입출력 노드, 코멘트 박스와 박스에 걸친 노드는 기준 위치에 둡니다.
+- **Reroute Long Wires**는 먼 곳으로 뻗는 숫자 및 텍스처 오브젝트 와이어를 Named Reroute로 바꿉니다. 같은 출력의 변환된 와이어는 선언을 공유합니다. 매개 변수 이름이나 보내는 노드의 제목을 쓰고, Custom 출력은 설명이나 대상 입력 핀 이름을 사용합니다. 둘 다 없으면 `Result`를 쓰며, 중복 이름에는 번호를 붙입니다. 짧은 와이어와 바로 옆 열로 향하는 단일 연결은 직접 연결로 유지합니다.
 
 노드를 선택하면 해당 그래프의 선택 항목에 적용합니다. 서브그래프를 정리하려면 그 안에서 노드를 선택합니다. 선택이 없으면 루트 그래프에 적용합니다. 두 작업은 각각 실행 취소할 수 있으며, 확인한 뒤 Material Editor에서 **Apply** 또는 **Save**를 누릅니다.
 
@@ -20,7 +20,9 @@ Unreal Engine 5.9의 Material, Material Instance Constant, Material Function을 
 
 에디터 창 없이 실행하려면 `UnrealEditor-Cmd.exe MyProject.uproject -run=MaterialCodec` 명령에 `-Mode=Export`, `-Mode=Validate`, `-Mode=Import` 중 하나를 지정합니다. UE 5.9와 플러그인이 활성화된 프로젝트를 사용합니다.
 
-노드 정리에는 `-Mode=Arrange`, `-Mode=Reroute`, 또는 두 작업을 순서대로 실행하는 `-Mode=Cleanup`을 사용합니다. Material과 Material Function 그래프에 적용합니다. 입력은 `-Asset` 또는 `-Json`, 결과는 `-OutputAsset` 또는 `-OutputJson`으로 지정합니다. `-Graph`와 `-Nodes`로 작업 범위를 제한할 수 있습니다. 기존 에셋이나 JSON은 덮어쓰지 않습니다.
+노드 정리에는 `-Mode=Arrange`, `-Mode=Reroute`, 또는 두 작업을 순서대로 실행하는 `-Mode=Cleanup`을 사용합니다. Material과 Material Function 그래프에 적용합니다. 입력은 `-Asset` 또는 `-Json`, 새 결과 경로는 `-OutputAsset` 또는 `-OutputJson`으로 지정합니다. `-Graph`와 `-Nodes`로 작업 범위를 제한할 수 있습니다.
+
+기존 Material을 같은 경로에 저장하려면 `-InPlace`를 명시하고 `-Asset` 또는 `-AssetList`를 지정합니다. `-AssetList`는 한 줄에 오브젝트 경로 하나를 적은 UTF-8 텍스트 파일입니다. `-Mode=Export -AssetList=<파일> -JsonDir=<폴더>`로 여러 에셋을 내보낼 수 있습니다. `-CheckRoundTrip`을 더하면 JSON을 검증하고 재내보낸 결과까지 비교합니다.
 
 플러그인 기능을 추가할 때 에디터와 CLI에서 동일한 핵심 코드를 사용합니다.
 

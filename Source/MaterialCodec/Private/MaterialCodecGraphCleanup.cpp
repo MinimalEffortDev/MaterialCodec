@@ -1,8 +1,11 @@
 #include "MaterialCodecGraphCleanup.h"
 
+#include "Algo/Count.h"
 #include "EdGraph/EdGraphPin.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GraphEditor.h"
 #include "IMaterialEditor.h"
+#include "Kismet2/BlueprintEditorUtils.h"
 #include "Layout/SlateRect.h"
 #include "MaterialEditingLibrary.h"
 #include "MaterialEditorUtilities.h"
@@ -12,9 +15,12 @@
 #include "MaterialGraph/MaterialGraphNode_Root.h"
 #include "MaterialGraph/MaterialGraphSchema.h"
 #include "Materials/MaterialExpressionComposite.h"
+#include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionNamedReroute.h"
+#include "Materials/MaterialFunction.h"
 #include "ScopedTransaction.h"
+#include "SGraphNode.h"
 
 #define LOCTEXT_NAMESPACE "MaterialCodecGraphCleanup"
 
@@ -23,10 +29,8 @@ namespace MaterialCodec::GraphCleanup
 namespace
 {
 	constexpr int32 Grid = 16;
-	constexpr int32 ColumnGap = 144;
-	constexpr int32 RowGap = 80;
-	constexpr int32 LabelWidth = 224;
-	constexpr int32 LabelHeight = 64;
+	constexpr int32 ColumnGap = 288;
+	constexpr int32 RowGap = 24;
 	constexpr int32 LabelGap = 32;
 
 	FIntPoint Position(const UEdGraphNode& Node)
@@ -39,24 +43,97 @@ namespace
 		return FMath::CeilToInt(static_cast<double>(Value) / Grid) * Grid;
 	}
 
-	FIntPoint NodeSize(const UEdGraphNode& Node, const TSharedPtr<SGraphEditor>& Editor)
+	FIntPoint LabelSize(const FString& Name)
 	{
+		return { FMath::Max(96, 64 + Name.Len() * 12), 56 };
+	}
+
+	FIntPoint NodeSize(UEdGraphNode& Node, const TSharedPtr<SGraphEditor>& Editor)
+	{
+		const UMaterialGraphNode* MaterialNode = Cast<UMaterialGraphNode>(&Node);
+		const UMaterialExpression* Expression = MaterialNode ? MaterialNode->MaterialExpression.Get() : nullptr;
+		const int32 OutputCount = Expression ? Algo::CountIf(Node.Pins, [](const UEdGraphPin* Pin)
+		{
+			return Pin->Direction == EGPD_Output && Pin->PinType.PinCategory != UMaterialGraphSchema::PC_Exec;
+		}) : 0;
+		// Detached widgets can undermeasure the rows of multi-channel outputs in the graph panel.
+		const int32 OutputHeight = OutputCount >= 5 ? 48 + OutputCount * 32 : 0;
 		FSlateRect Bounds;
 		if (Editor && Editor->GetBoundsForNode(&Node, Bounds, 0.0f)
 			&& Bounds.Right > Bounds.Left && Bounds.Bottom > Bounds.Top)
 		{
-			return { FMath::CeilToInt(Bounds.Right - Bounds.Left), FMath::CeilToInt(Bounds.Bottom - Bounds.Top) };
+			return { FMath::CeilToInt(Bounds.Right - Bounds.Left),
+				FMath::Max(OutputHeight, FMath::CeilToInt(Bounds.Bottom - Bounds.Top)) };
 		}
-		if (Node.NodeWidth > 0 && Node.NodeHeight > 0)
+		if (Node.IsA<UMaterialGraphNode_Comment>() && Node.NodeWidth > 0 && Node.NodeHeight > 0)
 		{
 			return { Node.NodeWidth, Node.NodeHeight };
 		}
-		const UMaterialGraphNode* MaterialNode = Cast<UMaterialGraphNode>(&Node);
-		if (MaterialNode && MaterialNode->MaterialExpression && MaterialNode->MaterialExpression->IsA<UMaterialExpressionRerouteBase>())
+		// A detached widget can be measured without opening a graph editor or drawing a preview.
+		if (!Editor && Node.GetSchema() && FSlateApplication::IsInitialized() && FSlateApplication::Get().GetRenderer())
 		{
-			return { LabelWidth, LabelHeight };
+			if (const TSharedPtr<SGraphNode> Widget = Node.CreateVisualWidget())
+			{
+				Widget->SlatePrepass(1.0f);
+				const FVector2D Size = Widget->GetDesiredSize();
+				if (Size.X > 0 && Size.Y > 0)
+				{
+					return { FMath::CeilToInt32(Size.X), FMath::Max(OutputHeight, FMath::CeilToInt32(Size.Y)) };
+				}
+			}
 		}
-		return { 304, FMath::Max(144, 40 + Node.Pins.Num() * 26) };
+
+		TArray<FString> TitleLines;
+		Node.GetNodeTitle(ENodeTitleType::FullTitle).ToString().ParseIntoArrayLines(TitleLines);
+		if (Expression && Expression->IsA<UMaterialExpressionNamedRerouteBase>())
+		{
+			return LabelSize(TitleLines.IsEmpty() ? FString() : TitleLines[0]);
+		}
+		int32 Width = 120;
+		for (const FString& Line : TitleLines)
+		{
+			Width = FMath::Max(Width, 56 + Line.Len() * 12);
+		}
+		int32 PinRows[2] = {};
+		int32 PinWidths[2] = {};
+		const UMaterialGraph* Graph = Cast<UMaterialGraph>(Node.GetGraph());
+		const bool bRoot = Graph && Graph->RootNode == &Node;
+		for (const UEdGraphPin* Pin : Node.Pins)
+		{
+			if (Pin->bHidden || (bRoot && Graph->MaterialInputs.IsValidIndex(Pin->SourceIndex)
+				&& !Graph->MaterialInputs[Pin->SourceIndex].IsVisiblePin(Graph->Material)))
+			{
+				continue;
+			}
+			const int32 Side = Pin->Direction == EGPD_Output ? 1 : 0;
+			++PinRows[Side];
+			const int32 NameLength = Pin->PinFriendlyName.IsEmpty() ? Pin->PinName.GetStringLength()
+				: Pin->PinFriendlyName.ToString().Len();
+			const int32 ValueLength = Pin->LinkedTo.IsEmpty() ? Pin->DefaultValue.Len() : 0;
+			PinWidths[Side] = FMath::Max(PinWidths[Side], 28 + 9 * (NameLength + ValueLength));
+		}
+		Width = FMath::Max(Width, 24 + PinWidths[0] + PinWidths[1]);
+		int32 Height = 36 + 18 * FMath::Max(0, TitleLines.Num() - 1) + 24 * FMath::Max(PinRows[0], PinRows[1]);
+		if (Expression && Expression->ShouldShowPreview())
+		{
+			Width = FMath::Max(Width, 152);
+			Height += 112;
+		}
+		if (const UMaterialExpressionCustom* Custom = Cast<UMaterialExpressionCustom>(Expression))
+		{
+			Height += 24;
+			if (Custom->ShowCode)
+			{
+				TArray<FString> Lines;
+				Custom->Code.ParseIntoArrayLines(Lines, false);
+				for (const FString& Line : Lines)
+				{
+					Width = FMath::Max(Width, 64 + Line.Replace(TEXT("\t"), TEXT("    ")).Len() * 10);
+				}
+				Height += 48 + Lines.Num() * 20;
+			}
+		}
+		return { Width, FMath::Max3(56, Height, OutputHeight) };
 	}
 
 	bool Overlaps(const FIntRect& A, const FIntRect& B, int32 Padding = 0)
@@ -110,14 +187,22 @@ namespace
 		int32 Depth = 0;
 		TArray<int32> Inputs;
 		TArray<int32> Outputs;
+		TMap<int32, int32> ConsumerPins;
+		int32 FirstInputPin = MAX_int32;
+		int32 LastInputPin = 0;
+		FIntPoint Planned;
 	};
 
-	void AddDependency(TArray<FLayoutItem>& Items, int32 From, int32 To)
+	void AddDependency(TArray<FLayoutItem>& Items, int32 From, int32 To, int32 PinIndex)
 	{
 		if (From != To)
 		{
 			Items[From].Outputs.AddUnique(To);
 			Items[To].Inputs.AddUnique(From);
+			int32& FirstPin = Items[From].ConsumerPins.FindOrAdd(To, PinIndex);
+			FirstPin = FMath::Min(FirstPin, PinIndex);
+			Items[To].FirstInputPin = FMath::Min(Items[To].FirstInputPin, PinIndex);
+			Items[To].LastInputPin = FMath::Max(Items[To].LastInputPin, PinIndex);
 		}
 	}
 
@@ -214,19 +299,82 @@ namespace
 			Origin.X = Items[Anchor].Bounds.Min.X - Offsets[Items[Anchor].Depth];
 		}
 
-		for (int32 Depth = 0; Depth < Columns.Num(); ++Depth)
+		for (TArray<int32>& Column : Columns)
 		{
-			TArray<int32>& Column = Columns[Depth];
-			Column.Sort();
-			int32 Y = GridUp(Origin.Y);
-			for (int32 Index : Column)
+			const auto PreferredCenter = [&Items, &Origin](int32 Index)
 			{
 				const FLayoutItem& Item = Items[Index];
-				if (Item.bFixed)
+				if (Item.Outputs.IsEmpty())
 				{
-					continue;
+					return static_cast<double>(Origin.Y) + Item.Bounds.Height() / 2.0;
 				}
-				const int32 X = GridUp(Origin.X + Offsets[Depth]);
+				double Sum = 0;
+				for (int32 Consumer : Item.Outputs)
+				{
+					const FLayoutItem& Target = Items[Consumer];
+					const double PinOffset = Item.ConsumerPins.FindChecked(Consumer)
+						- (Target.FirstInputPin + Target.LastInputPin) / 2.0;
+					Sum += Target.Planned.Y + Target.Bounds.Height() / 2.0 + PinOffset * 20.0;
+				}
+				return Sum / Item.Outputs.Num();
+			};
+			TMap<int32, double> Centers;
+			TArray<int32> Movable;
+			for (int32 Index : Column)
+			{
+				if (!Items[Index].bFixed)
+				{
+					Movable.Add(Index);
+					Centers.Add(Index, PreferredCenter(Index));
+				}
+			}
+			Movable.Sort([&Centers](int32 A, int32 B)
+			{
+				const double YA = Centers.FindChecked(A);
+				const double YB = Centers.FindChecked(B);
+				return YA == YB ? A < B : YA < YB;
+			});
+
+			// Fit touching rows as a block so fan-in extends on both sides of the consumer.
+			struct FRowBlock
+			{
+				int32 Count;
+				double Sum;
+				double Start() const { return Sum / Count; }
+			};
+			TArray<FRowBlock> Blocks;
+			int32 OffsetY = 0;
+			for (int32 Index : Movable)
+			{
+				const int32 Height = Items[Index].Bounds.Height();
+				Blocks.Add({ 1, Centers.FindChecked(Index) - Height / 2.0 - OffsetY });
+				while (Blocks.Num() > 1 && Blocks.Last(1).Start() > Blocks.Last().Start())
+				{
+					const FRowBlock Tail = Blocks.Pop();
+					Blocks.Last().Count += Tail.Count;
+					Blocks.Last().Sum += Tail.Sum;
+				}
+				OffsetY += GridUp(Height + RowGap);
+			}
+			TArray<int32> PreferredRows;
+			OffsetY = 0;
+			for (const FRowBlock& Block : Blocks)
+			{
+				const int32 StartY = GridUp(FMath::RoundToInt(Block.Start()));
+				for (int32 Row = 0; Row < Block.Count; ++Row)
+				{
+					PreferredRows.Add(StartY + OffsetY);
+					OffsetY += GridUp(Items[Movable[PreferredRows.Num() - 1]].Bounds.Height() + RowGap);
+				}
+			}
+
+			int32 NextRow = MIN_int32;
+			for (int32 Row = 0; Row < Movable.Num(); ++Row)
+			{
+				const int32 Index = Movable[Row];
+				FLayoutItem& Item = Items[Index];
+				const int32 X = GridUp(Origin.X + Offsets[Item.Depth]);
+				int32 Y = FMath::Max(NextRow, PreferredRows[Row]);
 				const FIntPoint Size = Item.Bounds.Max - Item.Bounds.Min;
 				for (bool bCollision = true; bCollision;)
 				{
@@ -242,12 +390,13 @@ namespace
 					}
 				}
 				const FIntPoint Next(X, Y);
+				Item.Planned = Next;
 				Occupied.Emplace(Next, Next + Size);
 				if (Next != Item.Bounds.Min)
 				{
 					Moves.Add(Item.Node, Next);
 				}
-				Y = GridUp(Y + Size.Y + RowGap);
+				NextRow = GridUp(Y + Size.Y + RowGap);
 			}
 		}
 	}
@@ -297,15 +446,15 @@ namespace
 			&& Input->MaskG == Output.MaskG && Input->MaskB == Output.MaskB && Input->MaskA == Output.MaskA;
 	}
 
-	TOptional<FIntPoint> FindLabelPosition(FIntPoint Preferred, TArray<FIntRect>& Occupied)
+	TOptional<FIntPoint> FindLabelPosition(FIntPoint Preferred, FIntPoint Size, TArray<FIntRect>& Occupied)
 	{
 		Preferred.X = GridUp(Preferred.X);
 		Preferred.Y = GridUp(Preferred.Y);
 		for (int32 Step = 0; Step < 7; ++Step)
 		{
-			const int32 Offset = ((Step + 1) / 2) * (LabelHeight + LabelGap) * (Step % 2 ? 1 : -1);
+			const int32 Offset = ((Step + 1) / 2) * GridUp(Size.Y + LabelGap) * (Step % 2 ? 1 : -1);
 			const FIntPoint Next(Preferred.X, Preferred.Y + Offset);
-			const FIntRect Bounds(Next, Next + FIntPoint(LabelWidth, LabelHeight));
+			const FIntRect Bounds(Next, Next + Size);
 			if (!OverlapsAny(Bounds, Occupied, Grid))
 			{
 				Occupied.Add(Bounds);
@@ -358,25 +507,99 @@ namespace
 	struct FWireGroup
 	{
 		UEdGraphPin* Source;
+		FName Name;
 		FIntPoint DeclarationPosition;
 		TArray<FWire> Wires;
 	};
 
-	FString RouteName(const UEdGraphPin& Source)
+	FString FirstTitleLine(const FString& Title)
 	{
-		FString Name = Source.GetOwningNode()->GetNodeTitle(ENodeTitleType::ListView).ToString();
 		int32 LineEnd = INDEX_NONE;
-		if (Name.FindChar(TEXT('\n'), LineEnd))
-		{
-			Name.LeftInline(LineEnd);
-		}
-		FString PinName = Source.PinFriendlyName.IsEmpty() ? Source.PinName.ToString() : Source.PinFriendlyName.ToString();
-		if (!PinName.IsEmpty() && !Source.PinName.IsNone() && !Name.EndsWith(PinName))
-		{
-			Name += TEXT(" ") + PinName;
-		}
-		return Name.IsEmpty() ? TEXT("Signal") : Name.Left(42);
+		return (Title.FindChar(TEXT('\n'), LineEnd) ? Title.Left(LineEnd) : Title).TrimStartAndEnd();
 	}
+
+	FName RouteName(const UEdGraphPin& Source, const TArray<UEdGraphPin*>& Targets, const TSet<FName>& ReservedNames)
+	{
+		const UMaterialExpression* Expression = GetExpression(Source.GetOwningNode());
+		const FName Parameter = Expression->GetParameterName();
+		FString Name;
+		if (!Parameter.IsNone())
+		{
+			Name = Parameter.ToString();
+		}
+		else if (const UMaterialExpressionCustom* Custom = Cast<UMaterialExpressionCustom>(Expression))
+		{
+			Name = FirstTitleLine(Custom->Description);
+			if (Name.IsEmpty() || Name == TEXT("Custom"))
+			{
+				Name.Reset();
+				for (const UEdGraphPin* Target : Targets)
+				{
+					const FString InputName = Target->PinFriendlyName.IsEmpty()
+						? Target->PinName.ToString() : Target->PinFriendlyName.ToString();
+					if (!InputName.TrimStartAndEnd().IsEmpty() && InputName != TEXT("None"))
+					{
+						Name = InputName;
+						break;
+					}
+				}
+				if (Name.IsEmpty())
+				{
+					Name = TEXT("Result");
+				}
+			}
+		}
+		else
+		{
+			Name = FirstTitleLine(Source.GetOwningNode()->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+		}
+		Name.RemoveFromStart(TEXT("Material Expression "));
+		Name.TrimStartAndEndInline();
+		if (Name.IsEmpty() || Name == TEXT("None"))
+		{
+			Name = TEXT("Signal");
+		}
+		FName UniqueName(*Name);
+		for (int32 Suffix = 1; ReservedNames.Contains(UniqueName); ++Suffix)
+		{
+			UniqueName = FName(*FString::Printf(TEXT("%s_%d"), *Name, Suffix));
+		}
+		return UniqueName;
+	}
+}
+
+UMaterialGraph& RebuildGraph(UMaterial& Material, UMaterialFunction* Function)
+{
+	if (!Material.MaterialGraph)
+	{
+		Material.MaterialGraph = CastChecked<UMaterialGraph>(FBlueprintEditorUtils::CreateNewGraph(&Material,
+			NAME_None, UMaterialGraph::StaticClass(), UMaterialGraphSchema::StaticClass()));
+	}
+	UMaterialGraph& Graph = *Material.MaterialGraph;
+	Graph.Material = &Material;
+	Graph.MaterialFunction = Function;
+	if (Function)
+	{
+		Material.GetExpressionCollection() = Function->GetExpressionCollection();
+	}
+	Graph.RebuildGraph();
+	return Graph;
+}
+
+TArray<UMaterialGraph*> GetMaterialGraphs(UMaterialGraph& Root)
+{
+	TArray<UMaterialGraph*> Graphs{ &Root };
+	for (int32 Index = 0; Index < Graphs.Num(); ++Index)
+	{
+		for (UEdGraph* Child : Graphs[Index]->SubGraphs)
+		{
+			if (UMaterialGraph* MaterialChild = Cast<UMaterialGraph>(Child))
+			{
+				Graphs.AddUnique(MaterialChild);
+			}
+		}
+	}
+	return Graphs;
 }
 
 int32 Arrange(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selection)
@@ -412,7 +635,11 @@ int32 Arrange(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selection)
 			|| Cast<UMaterialExpressionFunctionOutput>(GetExpression(Node))
 			|| (!Selection.IsEmpty() && !Selection.Contains(Node)) || OverlapsAny(Bounds, CommentBounds);
 		Indices.Add(Node, Items.Num());
-		Items.Add({ Node, Bounds, bFixed });
+		FLayoutItem& Item = Items.AddDefaulted_GetRef();
+		Item.Node = Node;
+		Item.Bounds = Bounds;
+		Item.bFixed = bFixed;
+		Item.Planned = Origin;
 		if (bFixed)
 		{
 			Occupied.Add(Bounds);
@@ -429,7 +656,7 @@ int32 Arrange(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selection)
 				{
 					if (const int32* To = Indices.Find(Linked->GetOwningNode()))
 					{
-						AddDependency(Items, Index, *To);
+						AddDependency(Items, Index, *To, FMath::Max(0, Linked->SourceIndex));
 					}
 				}
 			}
@@ -440,7 +667,7 @@ int32 Arrange(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selection)
 			{
 				if (const int32* From = Indices.Find(Usage->Declaration->GraphNode))
 				{
-					AddDependency(Items, *From, Index);
+					AddDependency(Items, *From, Index, 0);
 				}
 			}
 		}
@@ -480,6 +707,15 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 	const TSharedPtr<SGraphEditor> Editor = SGraphEditor::FindGraphEditorForGraph(&Graph);
 	TArray<FIntRect> Occupied;
 	TMap<const UEdGraphNode*, FIntRect> Bounds;
+	TMap<int32, int32> ColumnRightEdges;
+	TSet<FName> ReservedNames;
+	for (const UMaterialExpression* Expression : Graph.Material->GetExpressions())
+	{
+		if (const UMaterialExpressionNamedRerouteDeclaration* Declaration = Cast<UMaterialExpressionNamedRerouteDeclaration>(Expression))
+		{
+			ReservedNames.Add(Declaration->Name);
+		}
+	}
 	TArray<UEdGraphNode*> Sources;
 	for (UEdGraphNode* Node : Graph.Nodes)
 	{
@@ -489,6 +725,11 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 			const FIntRect Box(Origin, Origin + NodeSize(*Node, Editor));
 			Bounds.Add(Node, Box);
 			Occupied.Add(Box);
+			if (Node == Graph.RootNode || IsOrdinaryExpression(GetExpression(Node)))
+			{
+				int32& RightEdge = ColumnRightEdges.FindOrAdd(Origin.X, Box.Max.X);
+				RightEdge = FMath::Max(RightEdge, Box.Max.X);
+			}
 			if (IsOrdinaryExpression(GetExpression(Node)) && (Selection.IsEmpty() || Selection.Contains(Node)))
 			{
 				Sources.Add(Node);
@@ -507,7 +748,7 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 				continue;
 			}
 			const EMaterialValueType Type = UMaterialGraphSchema::GetMaterialIOValueType(Source);
-			if ((Type & MCT_Float) == 0)
+			if ((Type & (MCT_Float | MCT_Texture)) == 0)
 			{
 				continue;
 			}
@@ -521,6 +762,12 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 					continue;
 				}
 				const FIntRect& To = Bounds.FindChecked(Destination);
+				const int32 ColumnGapToTarget = To.Min.X - ColumnRightEdges.FindChecked(From.Min.X);
+				if (ColumnGapToTarget <= ColumnGap + Grid
+					&& Source->LinkedTo.Num() == 1 && To.Min.X > From.Min.X)
+				{
+					continue;
+				}
 				const int32 Length = FMath::Abs(To.Min.X - From.Max.X) + FMath::Abs(To.Min.Y - From.Min.Y);
 				if (Length >= 1000)
 				{
@@ -538,19 +785,21 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 					: NodeOrder(*A.GetOwningNode(), *B.GetOwningNode());
 			});
 
+			const FName Name = RouteName(*Source, Distant, ReservedNames);
+			const FIntPoint Size = LabelSize(Name.ToString());
 			const int32 OccupiedBefore = Occupied.Num();
 			const TOptional<FIntPoint> DeclarationPosition = FindLabelPosition(
-				{ From.Max.X + LabelGap, From.Min.Y }, Occupied);
+				{ From.Max.X + LabelGap, From.Min.Y }, Size, Occupied);
 			if (!DeclarationPosition)
 			{
 				continue;
 			}
-			FWireGroup Group{ Source, DeclarationPosition.GetValue(), {} };
+			FWireGroup Group{ Source, Name, DeclarationPosition.GetValue(), {} };
 			for (UEdGraphPin* Target : Distant)
 			{
 				const FIntRect& To = Bounds.FindChecked(Target->GetOwningNode());
 				const TOptional<FIntPoint> Location = FindLabelPosition(
-					{ To.Min.X - LabelWidth - LabelGap, To.Min.Y + FMath::Min(Target->SourceIndex, 8) * Grid }, Occupied);
+					{ To.Min.X - Size.X - LabelGap, To.Min.Y + FMath::Min(Target->SourceIndex, 8) * Grid }, Size, Occupied);
 				if (Location)
 				{
 					Group.Wires.Add({ Target, Location.GetValue() });
@@ -562,6 +811,7 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 			}
 			else
 			{
+				ReservedNames.Add(Name);
 				Plan.Add(MoveTemp(Group));
 			}
 		}
@@ -580,7 +830,8 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 	{
 		UMaterialExpressionNamedRerouteDeclaration* Declaration = CreateReroute<UMaterialExpressionNamedRerouteDeclaration>(
 			Graph, Group.DeclarationPosition);
-		Declaration->SetEditableName(RouteName(*Group.Source));
+		Declaration->Input.Connect(Group.Source->SourceIndex, GetExpression(Group.Source->GetOwningNode()));
+		Declaration->SetEditableName(Group.Name.ToString());
 		UEdGraphPin* DeclarationInput = FindPin(*Declaration, EGPD_Input);
 		if (!DeclarationInput)
 		{
@@ -600,6 +851,13 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 			}
 			Group.Source->BreakLinkTo(Wire.Target);
 			UsageOutput->MakeLinkTo(Wire.Target);
+			FExpressionInput* Input = FindInput(Graph, *Wire.Target);
+			Wire.Target->GetOwningNode()->Modify();
+			if (UMaterialExpression* Target = GetExpression(Wire.Target->GetOwningNode()))
+			{
+				Target->Modify();
+			}
+			Input->Connect(0, Usage);
 			++Replaced;
 		}
 		if (Replaced == 0)
@@ -617,10 +875,6 @@ int32 RerouteLongWires(UMaterialGraph& Graph, const TSet<UEdGraphNode*>& Selecti
 		if (const TSharedPtr<IMaterialEditor> EditorToolkit = FMaterialEditorUtilities::GetIMaterialEditorForObject(&Graph))
 		{
 			EditorToolkit->UpdateMaterialAfterGraphChange();
-		}
-		else
-		{
-			Graph.LinkMaterialExpressionsFromGraph();
 		}
 		Graph.NotifyGraphChanged();
 	}

@@ -104,7 +104,7 @@ void RegisterMenus()
 				TEXT("GraphEditor.AlignNodesLeft"));
 			AddButton(Section, Editor, EOperation::Reroute, TEXT("MaterialCodec.RerouteLongWires"),
 				LOCTEXT("RerouteLongWires", "Reroute Long Wires"),
-				LOCTEXT("RerouteLongWiresTip", "Replace long numeric wires between selected nodes with Named Reroutes. With no selection, use the root graph."),
+				LOCTEXT("RerouteLongWiresTip", "Replace long numeric and texture-object wires between selected nodes with Named Reroutes. With no selection, use the root graph."),
 				TEXT("Icons.Link"));
 		}));
 }

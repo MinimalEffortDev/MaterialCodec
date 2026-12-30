@@ -5,6 +5,7 @@
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionComment.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialExpressionComposite.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
@@ -18,6 +19,7 @@
 #include "Materials/MaterialFunctionMaterialLayer.h"
 #include "Materials/MaterialFunctionMaterialLayerBlend.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "Misc/PackageName.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -54,7 +56,9 @@ namespace
 		TEXT("MakeMaterialAttributes"), TEXT("BreakMaterialAttributes"), TEXT("BlendMaterialAttributes"),
 		TEXT("MaterialFunctionCall"), TEXT("Custom"), TEXT("Composite"), TEXT("PinBase"),
 		TEXT("NamedRerouteDeclaration"), TEXT("NamedRerouteUsage"), TEXT("MaterialAttributeLayers"),
-		TEXT("FunctionInput"), TEXT("FunctionOutput")
+		TEXT("FunctionInput"), TEXT("FunctionOutput"), TEXT("CollectionParameter"),
+		TEXT("ParticleColor"), TEXT("DecalColor"), TEXT("PerInstanceCustomData"),
+		TEXT("EyeAdaptation"), TEXT("EyeAdaptationInverse")
 	};
 
 	struct FNode
@@ -567,14 +571,14 @@ namespace
 	}
 }
 
-bool Export(UObject& Asset, FString& Json, FString& Error)
+bool Export(UObject& Asset, FString& Json, FString& Error, const FString* DocumentName)
 {
 	Json.Reset();
 	Error.Reset();
 	TSharedRef<FJsonObject> Document = MakeShared<FJsonObject>();
 	Document->SetStringField(TEXT("format"), TEXT("MaterialCodec"));
 	Document->SetNumberField(TEXT("version"), SchemaVersion);
-	Document->SetStringField(TEXT("name"), Asset.GetName());
+	Document->SetStringField(TEXT("name"), DocumentName ? *DocumentName : Asset.GetName());
 	const TSharedPtr<FJsonObject> Settings = WriteProperties(Asset, Error);
 	if (!Settings)
 	{
@@ -627,6 +631,7 @@ bool Export(UObject& Asset, FString& Json, FString& Error)
 
 	FNodeIds Ids;
 	TSet<FString> UsedIds;
+	TArray<FString> Unsupported;
 	for (UMaterialExpression* Expression : Expressions)
 	{
 		if (!Expression)
@@ -637,9 +642,9 @@ bool Export(UObject& Asset, FString& Json, FString& Error)
 		Type.RemoveFromStart(TEXT("MaterialExpression"));
 		if (FindNodeClass(Type) != Expression->GetClass())
 		{
-			Error = FString::Printf(TEXT("Unsupported node '%s' at (%d, %d)."), *Type,
-				Expression->MaterialExpressionEditorX, Expression->MaterialExpressionEditorY);
-			return false;
+			Unsupported.Add(FString::Printf(TEXT("%s at (%d, %d)"), *Type,
+				Expression->MaterialExpressionEditorX, Expression->MaterialExpressionEditorY));
+			continue;
 		}
 		FString Id = Expression->GetMaterialExpressionId().ToString(EGuidFormats::DigitsWithHyphensLower);
 		if (!Expression->GetMaterialExpressionId().IsValid() || UsedIds.Contains(Id))
@@ -652,6 +657,11 @@ bool Export(UObject& Asset, FString& Json, FString& Error)
 		{
 			Expression->GetOutputs();
 		}
+	}
+	if (!Unsupported.IsEmpty())
+	{
+		Error = TEXT("Unsupported nodes: ") + FString::Join(Unsupported, TEXT(", "));
+		return false;
 	}
 
 	TArray<TSharedPtr<FJsonValue>> JsonNodes;
@@ -960,6 +970,13 @@ UObject* Decode(const FString& Json, FString& Error)
 		{
 			FPropertyChangedEvent Changed(Expression->GetClass()->FindPropertyByName(TEXT("ChannelNames")));
 			Expression->PostEditChangeProperty(Changed);
+		}
+		if (UMaterialExpressionCollectionParameter* Parameter = Cast<UMaterialExpressionCollectionParameter>(Expression))
+		{
+			if (Parameter->Collection)
+			{
+				Parameter->ParameterId = Parameter->Collection->GetParameterId(Parameter->ParameterName);
+			}
 		}
 		FGuid Guid;
 		if (FGuid::Parse(Id, Guid) && Guid.IsValid())

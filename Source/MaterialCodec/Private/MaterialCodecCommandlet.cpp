@@ -3,11 +3,9 @@
 #include "MaterialCodec.h"
 #include "MaterialCodecGraphCleanup.h"
 #include "HAL/FileManager.h"
-#include "Kismet2/BlueprintEditorUtils.h"
 #include "MaterialGraph/MaterialGraph.h"
 #include "MaterialGraph/MaterialGraphNode.h"
 #include "MaterialGraph/MaterialGraphNode_Root.h"
-#include "MaterialGraph/MaterialGraphSchema.h"
 #include "Materials/MaterialFunction.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
@@ -40,7 +38,7 @@ namespace
 		return Decoded;
 	}
 
-	bool SaveJsonMaterial(UObject& Material, const FString& JsonPath)
+	bool SaveJsonMaterial(UObject& Material, const FString& JsonPath, bool bCheckRoundTrip = false)
 	{
 		FString Json;
 		FString Error;
@@ -49,10 +47,40 @@ namespace
 			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("%s"), *Error);
 			return false;
 		}
+		if (bCheckRoundTrip)
+		{
+			TStrongObjectPtr<UObject> Decoded(MaterialCodec::Decode(Json, Error));
+			FString Reexported;
+			const FString Name = Material.GetName();
+			if (!Decoded || !MaterialCodec::Export(*Decoded, Reexported, Error, &Name) || Reexported != Json)
+			{
+				UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Round trip failed for '%s': %s"), *Material.GetPathName(),
+					Error.IsEmpty() ? TEXT("Re-export changed the JSON.") : *Error);
+				return false;
+			}
+		}
 		if (!FFileHelper::SaveStringToFile(Json, *JsonPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
 			&IFileManager::Get(), FILEWRITE_NoReplaceExisting))
 		{
 			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not create JSON file '%s'."), *JsonPath);
+			return false;
+		}
+		return true;
+	}
+
+	bool SaveExistingMaterial(UMaterial& Material)
+	{
+		FString PackageFile;
+		if (!FPackageName::DoesPackageExist(Material.GetPackage()->GetName(), &PackageFile))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("No existing package for '%s'."), *Material.GetPathName());
+			return false;
+		}
+		FSavePackageArgs SaveArgs;
+		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+		if (!UPackage::SavePackage(Material.GetPackage(), &Material, *PackageFile, SaveArgs))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not save '%s'."), *PackageFile);
 			return false;
 		}
 		return true;
@@ -139,28 +167,9 @@ namespace
 	bool CleanMaterial(UMaterial& Working, UMaterialFunction* Function, const FCleanupScope& Scope,
 		bool bArrange, bool bReroute, int32& Moved, int32& Rerouted)
 	{
-		UMaterialGraph* Root = CastChecked<UMaterialGraph>(FBlueprintEditorUtils::CreateNewGraph(&Working, NAME_None,
-			UMaterialGraph::StaticClass(), UMaterialGraphSchema::StaticClass()));
-		Working.MaterialGraph = Root;
-		Root->Material = &Working;
-		Root->MaterialFunction = Function;
-		if (Function)
-		{
-			Working.GetExpressionCollection() = Function->GetExpressionCollection();
-		}
-		Root->RebuildGraph();
+		UMaterialGraph* Root = &MaterialCodec::GraphCleanup::RebuildGraph(Working, Function);
 
-		TArray<UMaterialGraph*> Graphs{ Root };
-		for (int32 Index = 0; Index < Graphs.Num(); ++Index)
-		{
-			for (UEdGraph* Child : Graphs[Index]->SubGraphs)
-			{
-				if (UMaterialGraph* MaterialChild = Cast<UMaterialGraph>(Child))
-				{
-					Graphs.AddUnique(MaterialChild);
-				}
-			}
-		}
+		TArray<UMaterialGraph*> Graphs = MaterialCodec::GraphCleanup::GetMaterialGraphs(*Root);
 		Graphs.RemoveAll([Root, &Scope](const UMaterialGraph* Graph)
 		{
 			if (Scope.bRoot)
@@ -243,13 +252,97 @@ namespace
 		return true;
 	}
 
+	bool ReadAssetList(const FString& ListPath, TArray<FString>& Paths)
+	{
+		if (!FFileHelper::LoadFileToStringArray(Paths, *FPaths::ConvertRelativePathToFull(ListPath)))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not read asset list '%s'."), *ListPath);
+			return false;
+		}
+		TSet<FName> UniquePaths;
+		for (FString& Path : Paths)
+		{
+			Path.TrimStartAndEndInline();
+			if (Path.IsEmpty())
+			{
+				continue;
+			}
+			if (!FPackageName::IsValidObjectPath(Path) || UniquePaths.Contains(FName(*Path)))
+			{
+				UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Invalid or duplicate object path '%s' in asset list."), *Path);
+				return false;
+			}
+			UniquePaths.Add(FName(*Path));
+		}
+		Paths.RemoveAll([](const FString& Path) { return Path.IsEmpty(); });
+		if (Paths.IsEmpty())
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("The asset list is empty."));
+			return false;
+		}
+		return true;
+	}
+
+	bool CleanExistingMaterial(const FString& Path, const FCleanupScope& Scope, bool bArrange, bool bReroute)
+	{
+		UMaterial* Material = LoadObject<UMaterial>(nullptr, *Path);
+		if (!Material || !Material->IsAsset() || !Path.Equals(Material->GetPathName(), ESearchCase::IgnoreCase))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("In-place cleanup requires an existing base Material at '%s'."), *Path);
+			return false;
+		}
+		int32 Moved = 0;
+		int32 Rerouted = 0;
+		if (!CleanMaterial(*Material, nullptr, Scope, bArrange, bReroute, Moved, Rerouted)
+			|| ((Moved > 0 || Rerouted > 0) && !SaveExistingMaterial(*Material)))
+		{
+			return false;
+		}
+		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("Processed '%s'. Moved %d nodes and rerouted %d wires."),
+			*Path, Moved, Rerouted);
+		return true;
+	}
+
 	bool RunGraphCleanup(const FString& Params, const FString& AssetPath, const FString& JsonPath, bool bArrange, bool bReroute)
 	{
 		FString OutputAsset;
 		FString OutputJson;
 		FParse::Value(*Params, TEXT("-OutputAsset="), OutputAsset);
 		FParse::Value(*Params, TEXT("-OutputJson="), OutputJson);
+		FString AssetList;
+		const bool bHasAssetList = FParse::Value(*Params, TEXT("-AssetList="), AssetList);
+		if (FParse::Param(*Params, TEXT("InPlace")))
+		{
+			const bool bHasAsset = !AssetPath.IsEmpty();
+			if (bHasAsset == bHasAssetList || !JsonPath.IsEmpty() || !OutputAsset.IsEmpty() || !OutputJson.IsEmpty())
+			{
+				UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("-InPlace requires either -Asset or -AssetList and no JSON or output arguments."));
+				return false;
+			}
+			FCleanupScope Scope;
+			TArray<FString> Paths;
+			if (!ParseCleanupScope(Params, Scope) || (bHasAssetList && !ReadAssetList(AssetList, Paths)))
+			{
+				return false;
+			}
+			if (!bHasAssetList)
+			{
+				if (!FPackageName::IsValidObjectPath(AssetPath))
+				{
+					UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Invalid object path '%s'."), *AssetPath);
+					return false;
+				}
+				Paths.Add(AssetPath);
+			}
+			bool bSuccess = true;
+			for (const FString& Path : Paths)
+			{
+				bSuccess = CleanExistingMaterial(Path, Scope, bArrange, bReroute) && bSuccess;
+			}
+			return bSuccess;
+		}
 		if (AssetPath.IsEmpty() == JsonPath.IsEmpty() || OutputAsset.IsEmpty() == OutputJson.IsEmpty()
+			|| bHasAssetList
 			|| (!AssetPath.IsEmpty() && !FPackageName::IsValidObjectPath(AssetPath))
 			|| (!OutputAsset.IsEmpty() && !FPackageName::IsValidObjectPath(OutputAsset)))
 		{
@@ -291,6 +384,23 @@ namespace
 		}
 		return bSaved;
 	}
+
+	bool ExportMaterial(const FString& AssetPath, const FString& JsonPath, bool bCheckRoundTrip)
+	{
+		UObject* Material = LoadObject<UObject>(nullptr, *AssetPath);
+		if (!Material)
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not load Material '%s'."), *AssetPath);
+			return false;
+		}
+		if (!SaveJsonMaterial(*Material, JsonPath, bCheckRoundTrip))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Export failed for '%s'."), *AssetPath);
+			return false;
+		}
+		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("Exported '%s' to '%s'."), *AssetPath, *JsonPath);
+		return true;
+	}
 }
 
 UMaterialCodecCommandlet::UMaterialCodecCommandlet()
@@ -307,6 +417,8 @@ int32 UMaterialCodecCommandlet::Main(const FString& Params)
 	{
 		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Export|Validate|Import -Json=<file> [-Asset=/Game/Path/Name.Name]"));
 		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Arrange|Reroute|Cleanup (-Asset=<object path> or -Json=<file>) (-OutputAsset=<new object path> or -OutputJson=<new file>) [-Graph=Root|<Composite GUID>] [-Nodes=<GUID,GUID,Output>]"));
+		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Arrange|Reroute|Cleanup -InPlace (-Asset=<object path> or -AssetList=<file>)"));
+		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Export -AssetList=<file> -JsonDir=<directory> [-CheckRoundTrip]"));
 		return 0;
 	}
 
@@ -326,6 +438,38 @@ int32 UMaterialCodecCommandlet::Main(const FString& Params)
 	const bool bExport = Mode.Equals(TEXT("Export"), ESearchCase::IgnoreCase);
 	const bool bImport = Mode.Equals(TEXT("Import"), ESearchCase::IgnoreCase);
 	const bool bValidate = Mode.Equals(TEXT("Validate"), ESearchCase::IgnoreCase);
+	const bool bCheckRoundTrip = FParse::Param(*Params, TEXT("CheckRoundTrip"));
+	FString AssetList;
+	if (FParse::Value(*Params, TEXT("-AssetList="), AssetList))
+	{
+		FString Directory;
+		TArray<FString> Paths;
+		if (!bExport || !AssetPath.IsEmpty() || !JsonPath.IsEmpty()
+			|| !FParse::Value(*Params, TEXT("-JsonDir="), Directory) || Directory.IsEmpty())
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Batch export requires -Mode=Export -AssetList=<file> -JsonDir=<directory>."));
+			return 1;
+		}
+		if (!ReadAssetList(AssetList, Paths))
+		{
+			return 1;
+		}
+		Directory = FPaths::ConvertRelativePathToFull(Directory);
+		bool bSuccess = true;
+		for (const FString& Path : Paths)
+		{
+			// Preserve the package path so identical asset names in different folders do not collide.
+			const FString Destination = Directory / (Path.Mid(1) + TEXT(".json"));
+			if (!IFileManager::Get().MakeDirectory(*FPaths::GetPath(Destination), true))
+			{
+				UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not create parent directory of '%s'."), *Destination);
+				bSuccess = false;
+				continue;
+			}
+			bSuccess = ExportMaterial(Path, Destination, bCheckRoundTrip) && bSuccess;
+		}
+		return bSuccess ? 0 : 1;
+	}
 	if ((!bExport && !bImport && !bValidate) || JsonPath.IsEmpty()
 		|| ((bExport || bImport) && !FPackageName::IsValidObjectPath(AssetPath)))
 	{
@@ -336,18 +480,7 @@ int32 UMaterialCodecCommandlet::Main(const FString& Params)
 
 	if (bExport)
 	{
-		UObject* Material = LoadObject<UObject>(nullptr, *AssetPath);
-		if (!Material)
-		{
-			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not load Material '%s'."), *AssetPath);
-			return 1;
-		}
-		if (!SaveJsonMaterial(*Material, JsonPath))
-		{
-			return 1;
-		}
-		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("Exported '%s' to '%s'."), *AssetPath, *JsonPath);
-		return 0;
+		return ExportMaterial(AssetPath, JsonPath, bCheckRoundTrip) ? 0 : 1;
 	}
 
 	TStrongObjectPtr<UObject> Decoded(LoadJsonMaterial(JsonPath));

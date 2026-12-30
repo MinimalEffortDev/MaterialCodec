@@ -24,8 +24,50 @@
 #include "Serialization/JsonSerializer.h"
 #include "UObject/StrongObjectPtr.h"
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaterialCodecContextNodeTest, "MaterialCodec.ContextNodeRoundTrip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
+
+bool FMaterialCodecContextNodeTest::RunTest(const FString& Parameters)
+{
+	TStrongObjectPtr<UMaterial> Material(NewObject<UMaterial>(GetTransientPackage(), NAME_None, RF_Transient));
+	const TCHAR* Classes[] = {
+		TEXT("CollectionParameter"), TEXT("ParticleColor"), TEXT("DecalColor"),
+		TEXT("PerInstanceCustomData"), TEXT("EyeAdaptation"), TEXT("EyeAdaptationInverse")
+	};
+	for (const TCHAR* Type : Classes)
+	{
+		UClass* Class = FindObject<UClass>(nullptr, *(FString(TEXT("/Script/Engine.MaterialExpression")) + Type));
+		if (!TestNotNull(Type, Class))
+		{
+			return false;
+		}
+		UMaterialEditingLibrary::CreateMaterialExpressionEx(Material.Get(), nullptr, Class, nullptr, 0, 0, false);
+	}
+	FString Json;
+	FString Error;
+	if (!MaterialCodec::Export(*Material, Json, Error))
+	{
+		AddError(Error);
+		return false;
+	}
+	TStrongObjectPtr<UObject> Decoded(MaterialCodec::Decode(Json, Error));
+	if (!Decoded)
+	{
+		AddError(Error);
+		return false;
+	}
+	FString Reexported;
+	const FString Name = Material->GetName();
+	if (!MaterialCodec::Export(*Decoded, Reexported, Error, &Name))
+	{
+		AddError(Error);
+		return false;
+	}
+	return TestEqual(TEXT("The context nodes re-export identically"), Reexported, Json);
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaterialCodecRoundTripTest, "MaterialCodec.RoundTrip",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
 
 bool FMaterialCodecRoundTripTest::RunTest(const FString& Parameters)
 {
@@ -138,7 +180,7 @@ bool FMaterialCodecRoundTripTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaterialCodecAdvancedTest, "MaterialCodec.AdvancedRoundTrip",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
 
 bool FMaterialCodecAdvancedTest::RunTest(const FString& Parameters)
 {
@@ -255,7 +297,7 @@ bool FMaterialCodecAdvancedTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaterialCodecFunctionTest, "MaterialCodec.FunctionRoundTrip",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
 
 bool FMaterialCodecFunctionTest::RunTest(const FString& Parameters)
 {

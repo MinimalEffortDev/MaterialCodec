@@ -29,7 +29,20 @@ $revised = 'C:\Work\MyProject\Saved\Revised.json'
 
 Exit code zero indicates success. A nonzero code comes with diagnostics in the Unreal log. Export requires a new JSON filename. Validate resolves asset references and rebuilds a transient graph. Import saves a new Unreal asset package. A run with `-nullrhi` skips GPU shader compilation. For shader review, open the asset in the Material Editor or run the import with rendering enabled using `-AllowCommandletRendering` and without `-nullrhi`.
 
-Use `-Mode=Arrange` to space and arrange nodes, `-Mode=Reroute` to replace long numeric wires with Named Reroutes, or `-Mode=Cleanup` to run both in that order. These modes accept a Material or Material Function graph. Choose one input (`-Asset` or `-Json`) and one new output (`-OutputAsset` or `-OutputJson`). The default scope includes root and collapsed graphs. Pass `-Graph=Root` or a Composite node GUID to restrict it. Use `-Nodes=<GUID>,<GUID>` for specific nodes; `Output` refers to the base Material root node. For targeted edits, use node IDs from an export or assign valid GUIDs in JSON you author. A reroute with a node selection requires both endpoints in that selection. Headless layout uses estimated node dimensions.
+Use `-Mode=Arrange` to space and arrange nodes, `-Mode=Reroute` to replace long numeric and texture-object wires with Named Reroutes, or `-Mode=Cleanup` to run both in that order. These modes accept a Material or Material Function graph. Choose one input (`-Asset` or `-Json`) and one new output (`-OutputAsset` or `-OutputJson`). The default scope includes root and collapsed graphs. Pass `-Graph=Root` or a Composite node GUID to restrict it. Use `-Nodes=<GUID>,<GUID>` for specific nodes. `Output` refers to the base Material root node. For targeted edits, use node IDs from an export or assign valid GUIDs in JSON you author. A reroute with a node selection requires both endpoints in that selection.
+
+Arrange uses Slate bounds when available and otherwise estimates node dimensions from titles, pins, and expanded previews or Custom code. It reserves extra height for nodes with many output pins, including Particle Color, Decal Color, and Vertex Color. Arrange orders incoming nodes by destination pin and centers packed rows around their consumers. Reroute preserves single wires to the adjacent column and sizes each inserted node from its final label. Labels use the parameter name (including Collection Parameter) or the source node title. Custom outputs use the description, a named destination pin, or `Result` when neither is available. Duplicate labels get numeric suffixes.
+
+Pass `-InPlace` to apply Arrange, Reroute, or Cleanup to existing base Materials. Use `-Asset` for one Material or `-AssetList` for a UTF-8 file with one Unreal object path per line. The command saves changed packages at their current paths. Supply asset paths without JSON or output arguments. Each asset saves independently, and the command returns a nonzero status if any asset fails.
+
+```powershell
+& $ue $project -run=MaterialCodec -Mode=Cleanup -InPlace "-AssetList=$list" -unattended -nullrhi -stdout
+& $ue $project -run=MaterialCodec -Mode=Export "-AssetList=$list" "-JsonDir=$destination" -CheckRoundTrip -unattended -nullrhi -stdout
+```
+
+Batch export creates one JSON file per asset under `-JsonDir`, using each object's Unreal path for the relative filename. Export reports all unsupported expression nodes it finds in an asset. `-CheckRoundTrip` validates each export by decoding it and checking that a re-export using the original document name produces identical JSON. It works with single-asset export too.
+
+Editor Python can call `unreal.MaterialCodecEditorLibrary.cleanup_material(material)` before recompiling and saving a generated material. It applies the same Arrange and Reroute passes as CLI Cleanup to the root graph and collapsed subgraphs in memory. To arrange only the root, call `arrange_material(material)`. When the plugin is optional, look up the library with `getattr(unreal, "MaterialCodecEditorLibrary", None)`.
 
 ```powershell
 & $ue $project -run=MaterialCodec -Mode=Cleanup "-Json=$revised" '-OutputJson=C:\Work\MyProject\Saved\Clean.json' -unattended -nullrhi -stdout
