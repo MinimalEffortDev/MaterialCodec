@@ -776,6 +776,10 @@ bool Export(UObject& Asset, FString& Json, FString& Error, const FString* Docume
 		Item->SetNumberField(TEXT("y"), Comment->MaterialExpressionEditorY);
 		Item->SetNumberField(TEXT("width"), Comment->SizeX);
 		Item->SetNumberField(TEXT("height"), Comment->SizeY);
+		if (Comment->GetMaterialExpressionId().IsValid())
+		{
+			Item->SetStringField(TEXT("id"), Comment->GetMaterialExpressionId().ToString(EGuidFormats::DigitsWithHyphensLower));
+		}
 		Item->SetObjectField(TEXT("properties"), Properties);
 		Comments.Add(MakeShared<FJsonValueObject>(Item));
 	}
@@ -1061,6 +1065,16 @@ UObject* Decode(const FString& Json, FString& Error)
 				return nullptr;
 			}
 			Comment->bCommentBubbleVisible = Comment->bCommentBubbleVisible_InDetailsPanel;
+			if ((*CommentJson)->HasField(TEXT("id")))
+			{
+				FString Id;
+				if (!(*CommentJson)->TryGetStringField(TEXT("id"), Id)
+					|| !FGuid::Parse(Id, Comment->MaterialExpressionGuid) || !Comment->MaterialExpressionGuid.IsValid())
+				{
+					Error = TEXT("Invalid graph comment GUID.");
+					return nullptr;
+				}
+			}
 		}
 	}
 
@@ -1103,6 +1117,27 @@ UObject* Decode(const FString& Json, FString& Error)
 		}
 	}
 	return GraphAsset.Get();
+}
+
+void CopyOutputConstants(UMaterial& Target, UMaterial& Source)
+{
+	const UEnum* Properties = StaticEnum<EMaterialProperty>();
+	VisitConstants(*Target.GetEditorOnlyData(), [&Source, Properties](const TCHAR* Name, auto& Input)
+	{
+		using FInput = std::remove_reference_t<decltype(Input)>;
+		const EMaterialProperty Property = static_cast<EMaterialProperty>(Properties->GetValueByNameString(Name));
+		FMaterialInputDescription Description;
+		if (Source.GetExpressionInputDescription(Property, Description) && Description.Input)
+		{
+			const FInput& SourceInput = *static_cast<const FInput*>(Description.Input);
+			Input.UseConstant = SourceInput.UseConstant;
+			if (SourceInput.UseConstant)
+			{
+				Input.Constant = SourceInput.Constant;
+			}
+		}
+		return true;
+	});
 }
 
 UObject* CreateAsset(UObject& Decoded, const FString& ObjectPath, FString& Error)

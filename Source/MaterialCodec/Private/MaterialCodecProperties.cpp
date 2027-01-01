@@ -367,12 +367,17 @@ bool ReadComponents(const UScriptStruct* Type, void* Address, const TSharedPtr<F
 	return true;
 }
 
+bool IsEncodedProperty(const FProperty& Property)
+{
+	return IsEditable(Property) && IsSupported(Property);
+}
+
 TSharedPtr<FJsonObject> WriteProperties(const UObject& Object, FString& Error)
 {
 	TSharedRef<FJsonObject> Json = MakeShared<FJsonObject>();
 	for (TFieldIterator<FProperty> It(Object.GetClass()); It; ++It)
 	{
-		if (IsEditable(**It) && IsSupported(**It))
+		if (IsEncodedProperty(**It))
 		{
 			TSharedPtr<FJsonValue> Value = WriteValue(**It, It->ContainerPtrToValuePtr<void>(&Object));
 			if (!Value)
@@ -392,7 +397,7 @@ bool ReadProperties(UObject& Object, const FJsonObject& Properties, FString& Err
 	{
 		const FProperty* Property = Field.Key.Len() < NAME_SIZE
 			? Object.GetClass()->FindPropertyByName(FName(*Field.Key, FNAME_Find)) : nullptr;
-		if (!Property || !IsEditable(*Property) || !IsSupported(*Property))
+		if (!Property || !IsEncodedProperty(*Property))
 		{
 			Error = FString::Printf(TEXT("Unknown or unsupported property '%s'."), *Field.Key);
 			return false;

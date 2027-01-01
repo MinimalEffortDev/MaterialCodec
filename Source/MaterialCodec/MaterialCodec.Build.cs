@@ -8,7 +8,7 @@ public class MaterialCodec : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new[]
 		{
 			"AssetRegistry", "ContentBrowser", "Core", "CoreUObject", "DesktopPlatform",
-			"Engine", "GraphEditor", "Json", "MaterialEditor", "RenderCore", "Slate", "SlateCore", "ToolMenus", "UnrealEd"
+			"Engine", "GraphEditor", "Json", "MaterialEditor", "RenderCore", "RHI", "Slate", "SlateCore", "ToolMenus", "UnrealEd"
 		});
 	}
 }

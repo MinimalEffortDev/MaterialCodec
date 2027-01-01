@@ -1,8 +1,11 @@
 #include "MaterialCodec.h"
 #include "MaterialCodecGraphCleanup.h"
+#include "MaterialCodecUpdate.h"
 
 #include "ContentBrowserMenuContexts.h"
 #include "DesktopPlatformModule.h"
+#include "Editor.h"
+#include "EditorUndoClient.h"
 #include "Framework/Application/SlateApplication.h"
 #include "IContentBrowserSingleton.h"
 #include "IDesktopPlatform.h"
@@ -12,11 +15,13 @@
 #include "Materials/MaterialFunctionMaterialLayerBlend.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/FileHelper.h"
+#include "Misc/ITransaction.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
 #include "ObjectTools.h"
 #include "Modules/ModuleManager.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "ToolMenus.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -41,7 +46,7 @@ namespace
 		UObject* Material = Asset.GetAsset();
 		FString Json;
 		FString Error;
-		if (!Material || !MaterialCodec::Export(*Material, Json, Error))
+		if (!Material || !MaterialCodec::ExportForUpdate(*Material, Json, Error))
 		{
 			ShowError(Material ? Error : TEXT("The selected material could not be loaded."));
 			return;
@@ -64,25 +69,36 @@ namespace
 		}
 	}
 
-	void ImportMaterial()
+	bool OpenJsonFile(FString& OutPath, FString& OutJson)
 	{
 		IDesktopPlatform* Platform = FDesktopPlatformModule::Get();
 		if (!Platform)
 		{
 			ShowError(TEXT("The platform file dialog is unavailable."));
-			return;
+			return false;
 		}
 		TArray<FString> Files;
 		if (!Platform->OpenFileDialog(DialogParent(), TEXT("Open MaterialCodec JSON"), FPaths::ProjectSavedDir(),
 			TEXT(""), JsonFilter, EFileDialogFlags::None, Files) || Files.IsEmpty())
 		{
-			return;
+			return false;
 		}
 		const int64 Size = IFileManager::Get().FileSize(*Files[0]);
-		FString Json;
-		if (Size < 0 || Size > MaterialCodec::MaxDocumentBytes || !FFileHelper::LoadFileToString(Json, *Files[0]))
+		if (Size < 0 || Size > MaterialCodec::MaxDocumentBytes || !FFileHelper::LoadFileToString(OutJson, *Files[0]))
 		{
 			ShowError(TEXT("Could not read the JSON file. The size limit is 16 MiB."));
+			return false;
+		}
+		OutPath = MoveTemp(Files[0]);
+		return true;
+	}
+
+	void ImportMaterial()
+	{
+		FString Json;
+		FString Path;
+		if (!OpenJsonFile(Path, Json))
+		{
 			return;
 		}
 		FString Error;
@@ -96,7 +112,7 @@ namespace
 		FSaveAssetDialogConfig Config;
 		Config.DialogTitleOverride = LOCTEXT("Destination", "Create Material from JSON");
 		Config.DefaultPath = TEXT("/Game");
-		Config.DefaultAssetName = ObjectTools::SanitizeObjectName(FPaths::GetBaseFilename(Files[0]));
+		Config.DefaultAssetName = ObjectTools::SanitizeObjectName(FPaths::GetBaseFilename(Path));
 		const FString Prefix = Decoded->IsA<UMaterialFunction>() ? TEXT("MF_")
 			: Decoded->IsA<UMaterialInstanceConstant>() ? TEXT("MI_") : TEXT("M_");
 		if (!Config.DefaultAssetName.StartsWith(Prefix))
@@ -123,7 +139,88 @@ namespace
 		}
 	}
 
-	void RegisterExportMenu(UClass* TargetClass)
+	void UpdateMaterial(const FAssetData Asset)
+	{
+		TStrongObjectPtr<UObject> Material(Asset.GetAsset());
+		if (!Material || !Material->IsAsset())
+		{
+			ShowError(TEXT("The selected material asset could not be loaded."));
+			return;
+		}
+		UAssetEditorSubsystem* Editors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+		if (Editors && Editors->FindEditorForAsset(Material.Get(), false))
+		{
+			ShowError(TEXT("Close the selected asset's editor before applying JSON."));
+			return;
+		}
+		FString Json;
+		FString Path;
+		if (!OpenJsonFile(Path, Json))
+		{
+			return;
+		}
+		FString Error;
+		MaterialCodec::FAssetChanges Changes;
+		if (!MaterialCodec::UpdateAsset(*Material, Json, MaterialCodec::EUpdateMode::Preview, Changes, Error))
+		{
+			ShowError(Error);
+			return;
+		}
+		if (Changes.IsEmpty())
+		{
+			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("NoChanges", "The selected asset already matches the JSON."),
+				LOCTEXT("UpdateTitle", "Apply MaterialCodec JSON"));
+			return;
+		}
+		const FText Prompt = FText::Format(LOCTEXT("ConfirmUpdate", "Apply these changes to {0}?\n\n{1}"),
+			FText::FromString(Material->GetPathName()), FText::FromString(Changes.ToString()));
+		if (FMessageDialog::Open(EAppMsgType::YesNo, EAppReturnType::No, Prompt, LOCTEXT("UpdateTitle", "Apply MaterialCodec JSON"))
+			!= EAppReturnType::Yes)
+		{
+			return;
+		}
+		if (!MaterialCodec::UpdateAsset(*Material, Json, MaterialCodec::EUpdateMode::ApplyWithUndo, Changes, Error))
+		{
+			ShowError(Error);
+		}
+	}
+
+	class FMaterialCodecUndoClient final : public FSelfRegisteringEditorUndoClient
+	{
+	public:
+		virtual bool MatchesContext(const FTransactionContext& Context,
+			const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjects) const override
+		{
+			if (Context.Context != MaterialCodec::UpdateTransactionContext)
+			{
+				return false;
+			}
+			UpdatedAsset = Context.PrimaryObject;
+			return UpdatedAsset.IsValid();
+		}
+
+		virtual void PostUndo(bool bSuccess) override
+		{
+			if (bSuccess)
+			{
+				if (UObject* Asset = UpdatedAsset.Get())
+				{
+					MaterialCodec::RefreshUpdatedAsset(*Asset);
+				}
+			}
+			UpdatedAsset.Reset();
+		}
+
+		virtual void PostRedo(bool bSuccess) override
+		{
+			PostUndo(bSuccess);
+		}
+
+	private:
+		mutable TWeakObjectPtr<UObject> UpdatedAsset;
+	};
+
+	void RegisterAssetMenu(UClass* TargetClass)
 	{
 		UToolMenu* AssetMenu = UE::ContentBrowser::ExtendToolMenu_AssetContextMenu(TargetClass);
 		AssetMenu->FindOrAddSection(TEXT("MaterialCodec")).AddDynamicEntry(TEXT("MaterialCodec.ExportEntry"),
@@ -144,6 +241,12 @@ namespace
 					Section.AddMenuEntry(TEXT("MaterialCodec.Export"), LOCTEXT("Export", "Export Material to JSON"),
 						LOCTEXT("ExportTip", "Save this material asset as editable MaterialCodec JSON."), FSlateIcon(),
 						FUIAction(FExecuteAction::CreateStatic(&ExportMaterial, Asset)));
+					if (Context->bCanBeModified)
+					{
+						Section.AddMenuEntry(TEXT("MaterialCodec.Update"), LOCTEXT("Update", "Apply MaterialCodec JSON…"),
+							LOCTEXT("UpdateTip", "Preview and apply JSON exported from this asset."), FSlateIcon(),
+							FUIAction(FExecuteAction::CreateStatic(&UpdateMaterial, Asset)));
+					}
 				}
 			}));
 	}
@@ -160,6 +263,7 @@ public:
 
 	virtual void ShutdownModule() override
 	{
+		UndoClient.Reset();
 		UToolMenus::UnRegisterStartupCallback(StartupHandle);
 		UToolMenus::UnregisterOwner(this);
 	}
@@ -169,8 +273,12 @@ private:
 	{
 		const FToolMenuOwnerScoped Owner(this);
 		MaterialCodec::GraphCleanup::RegisterMenus();
-		RegisterExportMenu(UMaterialInterface::StaticClass());
-		RegisterExportMenu(UMaterialFunction::StaticClass());
+		RegisterAssetMenu(UMaterialInterface::StaticClass());
+		RegisterAssetMenu(UMaterialFunction::StaticClass());
+		if (GEditor)
+		{
+			UndoClient = MakeUnique<FMaterialCodecUndoClient>();
+		}
 
 		UToolMenu* ToolsMenu = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.MainMenu.Tools"));
 		ToolsMenu->FindOrAddSection(TEXT("MaterialCodec")).AddMenuEntry(TEXT("MaterialCodec.Import"),
@@ -180,6 +288,7 @@ private:
 	}
 
 	FDelegateHandle StartupHandle;
+	TUniquePtr<FMaterialCodecUndoClient> UndoClient;
 };
 
 IMPLEMENT_MODULE(FMaterialCodecModule, MaterialCodec)

@@ -6,6 +6,7 @@
 
 namespace MaterialCodec
 {
+	bool IsEncodedProperty(const FProperty& Property);
 	bool ReadInt(const TSharedPtr<FJsonValue>& Value, int32& Number);
 	TSharedPtr<FJsonObject> WriteProperties(const UObject& Object, FString& Error);
 	bool ReadProperties(UObject& Object, const FJsonObject& Properties, FString& Error);

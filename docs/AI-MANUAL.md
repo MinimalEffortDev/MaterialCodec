@@ -8,7 +8,7 @@ MaterialCodec exchanges Unreal Engine 5.9 Material graphs, Material Instance Con
 2. For analysis, start at the requested entry in `outputs` and follow each referenced node's `links` upstream. Resolve IDs through `nodes`. Check `constants` for direct material input defaults. Consider the material domain, blend mode, and whether the graph uses Material Attributes before describing what an output does.
 3. For edits, change only the properties or links necessary for the request. For example, if `MP_Roughness` links to a dedicated `ScalarParameter`, edit its `properties.DefaultValue`. If the node feeds other inputs, changing it affects those consumers too. For an edit scoped to one output, keep shared branches intact and use a separate supported node if needed.
 4. Check the full document for valid JSON, unique IDs, valid pin indices, at most one link per destination pin, resolved asset references, and an acyclic graph. Preserve values outside the request and supply the complete revised JSON for import. Keep the source export available for comparison.
-5. Prefer the commandlet for an unattended workflow. Use `Validate` first, then use `Import` with a new asset path when requested. In the editor, **Tools → Import Material from JSON…** creates the same asset and lets you review it before saving. Report whether you validated the JSON, imported the asset, or verified shader compilation.
+5. Prefer the commandlet for an unattended workflow. For a new asset, use `Validate` and then `Import` with a new asset path. For an existing asset, preserve the export's `source` metadata, preview with `Import -InPlace -DryRun`, then apply using `Import -InPlace` at the exported object path.
 
 When a texture, Material Function, static branch selection, or runtime input determines a result, describe that dependency. The JSON contains references and default values. Inspect the referenced project assets or rendered output when the task needs their actual contents or behavior.
 
@@ -27,7 +27,24 @@ $revised = 'C:\Work\MyProject\Saved\Revised.json'
 & $ue $project -run=MaterialCodec -Mode=Import '-Asset=/Game/Materials/M_Example_Revision.M_Example_Revision' "-Json=$revised" -unattended -nullrhi -stdout
 ```
 
-Exit code zero indicates success. A nonzero code comes with diagnostics in the Unreal log. Export requires a new JSON filename. Validate resolves asset references and rebuilds a transient graph. Import saves a new Unreal asset package. A run with `-nullrhi` skips GPU shader compilation. For shader review, open the asset in the Material Editor or run the import with rendering enabled using `-AllowCommandletRendering` and without `-nullrhi`.
+Exit code zero indicates success. A nonzero code comes with diagnostics in the Unreal log. Export requires a new JSON filename. Validate resolves asset references and rebuilds a transient graph. Ordinary import saves a new Unreal asset package. To check shaders during new-asset import, enable rendering using `-AllowCommandletRendering` and omit `-nullrhi`.
+
+### Apply JSON to an existing asset
+
+Run the export above, edit a copy of the JSON, then use the exact exported object path for both commands.
+
+```powershell
+& $ue $project -run=MaterialCodec -Mode=Import -InPlace -DryRun '-Asset=/Game/Materials/M_Example.M_Example' "-Json=$revised" -unattended -nullrhi -stdout
+& $ue $project -run=MaterialCodec -Mode=Import -InPlace '-Asset=/Game/Materials/M_Example.M_Example' "-Json=$revised" -unattended -nullrhi -stdout
+```
+
+- **Dry run** validates and decodes the full JSON, then reports added, removed, and changed nodes, links, and settings. Apply additionally runs shader validation on a transient copy at the session's shader platform and quality level. For functions it compiles a preview for each output. This checks the edited asset in the active configuration. Caller graphs and other shader platforms and permutations may need separate verification.
+- **Revision guard.** Keep the top-level `source` object intact. It binds the document to the exported object path, the exported asset state, and the saved package file. If the revision is stale, export the current asset and carry your intended edits forward. Earlier JSON without `source` remains valid for validation and new-asset import. Save before exporting when switching between the editor and CLI so both see the same revision.
+- **Identity.** Keep the IDs of nodes and comments you are editing. If replacing an expression class, assign a new node ID and update its connections. Existing nodes keep their parameter GUIDs. An identical document leaves the package and graph untouched.
+- **Supported assets.** The existing class must match the document kind and function subtype. Material, Material Instance Constant, and Material Function (including Layer and Layer Blend) are supported. A function's existing pin IDs, names, order, and types must stay compatible so its callers can retain their connections. Unsupported expression classes, execution wires, and existing graphs with missing or duplicate node or comment GUIDs return an error. A function without output pins cannot be compiled for in-place apply.
+- **Editor.** Close the asset editor for the target, then select **Apply MaterialCodec JSON…** from that asset's Content Browser menu. Review the change list and confirm. The update is a single editor transaction. Save the edited package in the editor after reviewing it.
+
+### Arrange and reroute
 
 Use `-Mode=Arrange` to space and arrange nodes, `-Mode=Reroute` to replace long numeric and texture-object wires with Named Reroutes, or `-Mode=Cleanup` to run both in that order. These modes accept a Material or Material Function graph. Choose one input (`-Asset` or `-Json`) and one new output (`-OutputAsset` or `-OutputJson`). The default scope includes root and collapsed graphs. Pass `-Graph=Root` or a Composite node GUID to restrict it. Use `-Nodes=<GUID>,<GUID>` for specific nodes. `Output` refers to the base Material root node. For targeted edits, use node IDs from an export or assign valid GUIDs in JSON you author. A reroute with a node selection requires both endpoints in that selection.
 
@@ -57,6 +74,7 @@ Editor Python can call `unreal.MaterialCodecEditorLibrary.cleanup_material(mater
 | `version` | `2` for new exports. The importer still accepts v1 base Material JSON. |
 | `kind` | In v2, `Material`, `MaterialInstance`, or `MaterialFunction`. A v1 document describes a base Material. |
 | `name` | Informational name. The user chooses the destination asset name during import. |
+| `source` | Original asset path and revision from the asset export. Required for in-place import. Preserve it when editing. |
 | `settings` | Required object of editable Material properties such as `TwoSided`, `BlendMode`, or `bUseMaterialAttributes`. |
 | `nodes` | Required for a Material or Material Function. Array of supported expression nodes. |
 | `outputs` | Required for a base Material. Object mapping Unreal `MP_*` input names to source node pins. |

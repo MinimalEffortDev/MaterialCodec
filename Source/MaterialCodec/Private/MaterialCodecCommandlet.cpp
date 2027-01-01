@@ -2,6 +2,7 @@
 
 #include "MaterialCodec.h"
 #include "MaterialCodecGraphCleanup.h"
+#include "MaterialCodecUpdate.h"
 #include "HAL/FileManager.h"
 #include "MaterialGraph/MaterialGraph.h"
 #include "MaterialGraph/MaterialGraphNode.h"
@@ -20,13 +21,22 @@ DEFINE_LOG_CATEGORY_STATIC(LogMaterialCodecCommandlet, Log, All);
 
 namespace
 {
+	bool LoadJson(const FString& JsonPath, FString& OutJson)
+	{
+		const int64 Bytes = IFileManager::Get().FileSize(*JsonPath);
+		if (Bytes < 0 || Bytes > MaterialCodec::MaxDocumentBytes || !FFileHelper::LoadFileToString(OutJson, *JsonPath))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not read JSON file '%s' within the 16 MiB size limit."), *JsonPath);
+			return false;
+		}
+		return true;
+	}
+
 	UObject* LoadJsonMaterial(const FString& JsonPath)
 	{
 		FString Json;
-		const int64 Bytes = IFileManager::Get().FileSize(*JsonPath);
-		if (Bytes < 0 || Bytes > MaterialCodec::MaxDocumentBytes || !FFileHelper::LoadFileToString(Json, *JsonPath))
+		if (!LoadJson(JsonPath, Json))
 		{
-			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Could not read JSON file '%s' within the 16 MiB size limit."), *JsonPath);
 			return nullptr;
 		}
 		FString Error;
@@ -59,6 +69,11 @@ namespace
 				return false;
 			}
 		}
+		if (Material.IsAsset() && !MaterialCodec::ExportForUpdate(Material, Json, Error))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("%s"), *Error);
+			return false;
+		}
 		if (!FFileHelper::SaveStringToFile(Json, *JsonPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
 			&IFileManager::Get(), FILEWRITE_NoReplaceExisting))
 		{
@@ -68,7 +83,7 @@ namespace
 		return true;
 	}
 
-	bool SaveExistingMaterial(UMaterial& Material)
+	bool SaveExistingMaterial(UObject& Material)
 	{
 		FString PackageFile;
 		if (!FPackageName::DoesPackageExist(Material.GetPackage()->GetName(), &PackageFile))
@@ -84,6 +99,37 @@ namespace
 			return false;
 		}
 		return true;
+	}
+
+	bool UpdateExistingMaterial(const FString& AssetPath, const FString& JsonPath, MaterialCodec::EUpdateMode Mode)
+	{
+		UObject* Asset = LoadObject<UObject>(nullptr, *AssetPath);
+		FString PackageFile;
+		if (!Asset || !Asset->IsAsset() || !AssetPath.Equals(Asset->GetPathName(), ESearchCase::IgnoreCase)
+			|| !FPackageName::DoesPackageExist(Asset->GetPackage()->GetName(), &PackageFile))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("In-place import requires an existing saved asset at '%s'."), *AssetPath);
+			return false;
+		}
+		if (Mode == MaterialCodec::EUpdateMode::Apply && IFileManager::Get().IsReadOnly(*PackageFile))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("The existing package is read-only: '%s'."), *PackageFile);
+			return false;
+		}
+		FString Json;
+		if (!LoadJson(JsonPath, Json))
+		{
+			return false;
+		}
+		FString Error;
+		MaterialCodec::FAssetChanges Changes;
+		if (!MaterialCodec::UpdateAsset(*Asset, Json, Mode, Changes, Error))
+		{
+			UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("%s"), *Error);
+			return false;
+		}
+		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("%s\n%s"), *AssetPath, *Changes.ToString());
+		return Mode == MaterialCodec::EUpdateMode::Preview || Changes.IsEmpty() || SaveExistingMaterial(*Asset);
 	}
 
 	bool SaveNewMaterial(UObject& Source, const FString& ObjectPath)
@@ -416,6 +462,7 @@ int32 UMaterialCodecCommandlet::Main(const FString& Params)
 	if (FParse::Param(*Params, TEXT("Help")))
 	{
 		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Export|Validate|Import -Json=<file> [-Asset=/Game/Path/Name.Name]"));
+		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Import -InPlace -Json=<file> -Asset=<existing object path> [-DryRun]"));
 		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Arrange|Reroute|Cleanup (-Asset=<object path> or -Json=<file>) (-OutputAsset=<new object path> or -OutputJson=<new file>) [-Graph=Root|<Composite GUID>] [-Nodes=<GUID,GUID,Output>]"));
 		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Arrange|Reroute|Cleanup -InPlace (-Asset=<object path> or -AssetList=<file>)"));
 		UE_LOG(LogMaterialCodecCommandlet, Display, TEXT("-run=MaterialCodec -Mode=Export -AssetList=<file> -JsonDir=<directory> [-CheckRoundTrip]"));
@@ -481,6 +528,19 @@ int32 UMaterialCodecCommandlet::Main(const FString& Params)
 	if (bExport)
 	{
 		return ExportMaterial(AssetPath, JsonPath, bCheckRoundTrip) ? 0 : 1;
+	}
+
+	const bool bInPlace = FParse::Param(*Params, TEXT("InPlace"));
+	const bool bDryRun = FParse::Param(*Params, TEXT("DryRun"));
+	if (bImport && bInPlace)
+	{
+		const MaterialCodec::EUpdateMode ModeToRun = bDryRun ? MaterialCodec::EUpdateMode::Preview : MaterialCodec::EUpdateMode::Apply;
+		return UpdateExistingMaterial(AssetPath, JsonPath, ModeToRun) ? 0 : 1;
+	}
+	if (bDryRun || bInPlace)
+	{
+		UE_LOG(LogMaterialCodecCommandlet, Error, TEXT("Use -Mode=Import -InPlace for in-place import, with -DryRun to preview."));
+		return 1;
 	}
 
 	TStrongObjectPtr<UObject> Decoded(LoadJsonMaterial(JsonPath));
