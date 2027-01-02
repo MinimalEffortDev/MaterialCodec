@@ -183,7 +183,7 @@ A Material Function uses `kind: "MaterialFunction"` and `functionType` of `Funct
 
 ## Import limits and errors
 
-- The importer accepts up to 4,096 nodes and 16 MiB of JSON. It rejects unknown node types, unknown or unsupported editable properties, invalid values, unresolved asset paths, invalid connections, duplicate IDs, and cycles.
+- The importer accepts up to 4,096 nodes, 4,096 comments, 4,096 entries in each array property, and 16 MiB of JSON. The exporter refuses what the importer would not read and names the property and its count. It rejects unknown node types, unknown or unsupported editable properties, invalid values, unresolved asset paths, invalid connections, duplicate IDs, and cycles.
 - The instance format is for Material Instance Constant assets. The plugin's supported node list and reflected property types define the current conversion scope. External texture data and referenced function graphs stay in separate assets. Export a function asset directly to analyze or change its internal graph.
 - Import creates a new Material package. If the destination exists, choose another package path.
 - A successful JSON validation does not establish shader validity. When the editor reports compile errors, inspect the new Material and its dependencies, then fix the graph before saving.

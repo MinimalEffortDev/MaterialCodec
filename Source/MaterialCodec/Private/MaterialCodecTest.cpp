@@ -66,6 +66,46 @@ bool FMaterialCodecContextNodeTest::RunTest(const FString& Parameters)
 	return TestEqual(TEXT("The context nodes re-export identically"), Reexported, Json);
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaterialCodecLimitsTest, "MaterialCodec.Limits",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
+
+/** Whatever is exported can be read again. What is too long for that is refused with its count. */
+bool FMaterialCodecLimitsTest::RunTest(const FString& Parameters)
+{
+	constexpr int32 Most = 4096;
+	for (const int32 Count : { Most, Most + 1 })
+	{
+		const bool bFits = Count <= Most;
+		TStrongObjectPtr<UMaterial> WithPaths(NewObject<UMaterial>(GetTransientPackage(), NAME_None, RF_Transient));
+		UMaterialExpressionCustom* Custom = CastChecked<UMaterialExpressionCustom>(UMaterialEditingLibrary::CreateMaterialExpressionEx(
+			WithPaths.Get(), nullptr, UMaterialExpressionCustom::StaticClass(), nullptr, 0, 0, false));
+		Custom->IncludeFilePaths.Init(TEXT("/Engine/A.ush"), Count);
+		TStrongObjectPtr<UMaterial> WithComments(NewObject<UMaterial>(GetTransientPackage(), NAME_None, RF_Transient));
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			UMaterialExpressionComment* Comment = NewObject<UMaterialExpressionComment>(WithComments.Get());
+			Comment->Material = WithComments.Get();
+			Comment->SizeX = 100;
+			Comment->SizeY = 100;
+			WithComments->GetExpressionCollection().AddComment(Comment);
+		}
+		for (UMaterial* Material : { WithPaths.Get(), WithComments.Get() })
+		{
+			FString Json;
+			FString Error;
+			const bool bExported = MaterialCodec::Export(*Material, Json, Error);
+			TestEqual(FString::Printf(TEXT("%d items: %s"), Count, *Error), bExported, bFits);
+			TestTrue(TEXT("The count is named"), bFits || Error.Contains(FString::FromInt(Count)));
+			if (bExported)
+			{
+				const TStrongObjectPtr<UObject> Decoded(MaterialCodec::Decode(Json, Error));
+				TestTrue(FString::Printf(TEXT("%d items can be read again: %s"), Count, *Error), Decoded.IsValid());
+			}
+		}
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMaterialCodecRoundTripTest, "MaterialCodec.RoundTrip",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::CommandletContext | EAutomationTestFlags::EngineFilter)
 

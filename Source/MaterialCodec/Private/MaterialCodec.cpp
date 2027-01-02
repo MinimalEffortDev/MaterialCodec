@@ -32,7 +32,7 @@ namespace MaterialCodec
 namespace
 {
 	constexpr int32 SchemaVersion = 2;
-	constexpr int32 MaxNodes = 4096;
+	constexpr int32 MaxNodes = MaxItems;
 	constexpr int32 MaxIdLength = 128;
 
 	// Keep creation restricted to known native nodes with straightforward property and pin layouts.
@@ -621,6 +621,11 @@ bool Export(UObject& Asset, FString& Json, FString& Error, const FString* Docume
 	if (Expressions.Num() > MaxNodes)
 	{
 		Error = TEXT("The material has too many nodes.");
+		return false;
+	}
+	if (EditorComments.Num() > MaxNodes)
+	{
+		Error = FString::Printf(TEXT("The material has %d comments. At most %d can be exported."), EditorComments.Num(), MaxNodes);
 		return false;
 	}
 	if (Collection.ExpressionExecBegin || Collection.ExpressionExecEnd)

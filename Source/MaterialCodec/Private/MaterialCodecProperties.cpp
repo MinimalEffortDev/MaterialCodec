@@ -81,6 +81,10 @@ namespace
 		if (const FArrayProperty* Array = CastField<FArrayProperty>(&Property))
 		{
 			FScriptArrayHelper Helper(Array, Address);
+			if (Helper.Num() > MaxItems)
+			{
+				return nullptr;
+			}
 			TArray<TSharedPtr<FJsonValue>> Values;
 			Values.Reserve(Helper.Num());
 			for (int32 Index = 0; Index < Helper.Num(); ++Index)
@@ -182,7 +186,7 @@ namespace
 		if (const FArrayProperty* Array = CastField<FArrayProperty>(&Property))
 		{
 			const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-			if (!Value->TryGetArray(Values) || Values->Num() > 4096)
+			if (!Value->TryGetArray(Values) || Values->Num() > MaxItems)
 			{
 				return false;
 			}
@@ -382,7 +386,11 @@ TSharedPtr<FJsonObject> WriteProperties(const UObject& Object, FString& Error)
 			TSharedPtr<FJsonValue> Value = WriteValue(**It, It->ContainerPtrToValuePtr<void>(&Object));
 			if (!Value)
 			{
-				Error = FString::Printf(TEXT("Cannot encode property '%s'."), *It->GetName());
+				const FArrayProperty* Array = CastField<FArrayProperty>(*It);
+				const int32 Count = Array ? FScriptArrayHelper(Array, It->ContainerPtrToValuePtr<void>(&Object)).Num() : 0;
+				Error = Count > MaxItems
+					? FString::Printf(TEXT("Property '%s' has %d items. At most %d can be exported."), *It->GetName(), Count, MaxItems)
+					: FString::Printf(TEXT("Cannot encode property '%s'."), *It->GetName());
 				return nullptr;
 			}
 			Json->SetField(It->GetName(), Value);
